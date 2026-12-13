@@ -19,7 +19,8 @@ Always push the Git repository update before uploading a Microsoft store update.
 - [x] Upgraded 2.4.0 and 2.5.0 separately in place, retaining each test profile and extension ID. Verified the new service worker, settings, directory, legacy and new read marks, history, first download and restart.
 - [x] Ran the five-round [performance and size comparisons](PERFORMANCE.md). Keep the reference archives and their checksums together when repeating the measurements.
 - [ ] Before publication, verify live Pixiv sign-in and bookmark changes, native folder permission prompts, writes to a chosen OS folder and drag-out to the intended external applications.
-- [ ] Verify the remote default branch and tag, rebuild the store ZIP from the pushed source, and record the Edge Add-ons submission status.
+- [x] On 2026-12-13, reran all 131 tests, the packaged Chinese regression suite and the English upgrade suite from 2.4.0 on Edge 159.0.4402.55. Pushed `master` and `v2.6.0` to GitHub at `069bc312162278197ada6851463d2ba1c0739b45`. Confirmed the remote default branch and tag, then rebuilt from the fetched commit in an empty directory. The ZIP and checksum matched byte for byte.
+- [x] Uploaded the verified package to the existing [Microsoft Edge Add-ons listing](https://microsoftedge.microsoft.com/addons/detail/eoglamapfieljcfhkjbklepdjfpcekjf) via Partner Center. At 2026-12-13 09:18:29 Asia/Shanghai, Microsoft showed 2.6.0 as `In review` and 2.4.0 as `Live`. Local receipt in `dist/pixiv-plus-2.6.0-edge-submission.json`.
 
 ## 2.5.0 local candidate
 
