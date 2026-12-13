@@ -9,6 +9,12 @@
 
 Always push the Git repository update before uploading a Microsoft store update.
 
+## 2.6.1 workbench home link
+
+- [x] All 131 Node tests, source and manifest checks, ZIP integrity and SHA-256 verification passed. Tested the ZIP in English and Simplified Chinese on Edge 159.0.4402.55 using simulated Pixiv pages. Confirmed same-tab navigation by clicking the wordmark, clicking the icon at 320 px and pressing Enter. Verified upgrades from 2.4.0 and 2.6.0.
+- [x] Pushed `master` and `v2.6.1` to GitHub at `12dd9d01d4b1863d740884f844cf78c8ffddd290`. A clean build from the fetched remote revision reproduced the 54,107-byte ZIP and checksum file byte for byte. SHA-256 is `f00c092d63d51240e4ab7fe379e086d886e6c0034149a45a8197feab62038f01`.
+- [x] Partner Center already showed 2.6.0 as `Live`, with no pending submission to cancel. Submitted 2.6.1 to the existing [Edge listing](https://microsoftedge.microsoft.com/addons/detail/eoglamapfieljcfhkjbklepdjfpcekjf) with unchanged permissions and availability. At 2026-12-13 17:39:18 Asia/Shanghai, 2.6.1 was `In review` and 2.6.0 remained `Live`. Local receipt in `dist/pixiv-plus-2.6.1-edge-submission.json`.
+
 ## 2.6.0 workbench and download improvements
 
 - [x] Installed the locked dependencies with `npm ci --ignore-scripts`. The dependency audit reported no known vulnerabilities. All 131 Node tests, source and manifest validation, and the generated icon comparison passed.
