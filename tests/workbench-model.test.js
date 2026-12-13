@@ -39,3 +39,27 @@ test('workbench store preserves discovery order and enriches records', () => {
   assert.equal(store.get('20').pageCount, 4);
   assert.equal(store.indexOf('10'), 1);
 });
+
+test('localized links work while lookalike domains, query strings and nonnumeric suffixes are ignored', () => {
+  const {extractWorkId} = loadModel();
+  assert.equal(extractWorkId('/en/artworks/123?ref=feed'), '123');
+  assert.equal(extractWorkId('https://www.pixiv.net/zh-cn/artworks/99/#page'), '99');
+  for (const invalid of ['https://example.com/artworks/5','/users/1?next=/artworks/7','/artworks/1oops','/artworks/1/draft']) {
+    assert.equal(extractWorkId(invalid), null);
+  }
+});
+
+test('identical scans do no work and placeholders cannot undo metadata enrichment', () => {
+  const store = loadModel().createStore();
+  const card = {id:'1', title:'placeholder', thumbUrl:'small.png'};
+  store.merge([card]);
+  assert.equal(store.merge([card]).updated.length, 0);
+  store.update(1, {title:'actual', pageCount:3, loaded:true});
+  assert.equal(store.merge([card]).updated.length, 0);
+  assert.equal(store.at(0).title, 'actual');
+  assert.equal(store.at(0).pageCount, 3);
+  store.clear();
+  assert.equal(store.size, 0);
+  assert.equal(store.get('1'), null);
+  assert.equal(store.indexOf(1), -1);
+});

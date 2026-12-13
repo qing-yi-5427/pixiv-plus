@@ -4,7 +4,7 @@
   const S = globalThis.PixivPlusSettings;
   const zh = chrome.i18n.getUILanguage().startsWith('zh');
   const t = (cn, en) => zh ? cn : en;
-  const fullPage = location.pathname.endsWith('/settings.html') || new URLSearchParams(location.search).get('view') === 'page';
+  const fullPage = new URLSearchParams(location.search).get('view') === 'page';
   document.documentElement.lang = zh ? 'zh-CN' : 'en';
   document.title = t('PixivPlus · 设置', 'PixivPlus · Settings');
   document.body.classList.toggle('full-page', fullPage);
@@ -12,8 +12,8 @@
   const controls = new Map(), panels = new Map(), tabs = [], pending = new Map();
   const observedChanges = new Map();
   const acknowledgedWrites = new Map();
-  let settings, sequence = 0;
-  let status, content, folderName, folderHint, resetFolder, filenameInput, filenameError, singleSample, multiSample, returnButton;
+  let settings, sequence = 0, folderRevision = 0, folderTabId;
+  let status, content, folderName, folderHint, resetFolder, filenameInput, filenameError, singleSample, multiSample;
 
   function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -30,7 +30,7 @@
   }
   function hint(text) { return el('p', { class: 'hint' }, text); }
   function setStatus(text, state = 'saved') {
-    if (state === 'saved' && filenameInput?.getAttribute('aria-invalid') === 'true') return;
+    if (state !== 'error' && filenameInput?.getAttribute('aria-invalid') === 'true') return;
     status.textContent = text;
     status.dataset.state = state;
   }
@@ -57,16 +57,22 @@
           acknowledgedWrites.set(key, revision);
           if (observedChanges.get(key) === observed.get(key)) settings[key] = value;
         }
-        if (revision === sequence) setStatus(t('已保存 · 即时生效', 'Saved · applied immediately'));
+        if (revision === sequence) setStatus(t('已保存', 'Saved'));
       } catch {
         if (revision === sequence) setStatus(t('保存失败，请重试刚才的修改', 'Could not save. Please retry your change.'), 'error');
-        for (const key of Object.keys(patch)) if (pending.get(key) === revision) renderControl(key, settings[key]);
-        if (patch.filenameTemplate !== undefined) updateSamples();
+        // Keep the latest draft across blur. A delayed failure of an older
+        // write must never replace a newer edit or its validation error.
+        if (pending.get('filenameTemplate') === revision && filenameInput.value.trim() === patch.filenameTemplate) {
+          filenameInput.setAttribute('aria-invalid', 'true');
+          filenameError.hidden = false;
+          filenameError.textContent = t('保存失败，按 Enter 重试。', 'Save failed. Press Enter to retry.');
+        }
       } finally {
         for (const key of Object.keys(patch)) {
           if (pending.get(key) !== revision) continue;
           pending.delete(key);
-          if (key !== 'filenameTemplate' || document.activeElement !== filenameInput) renderControl(key, settings[key]);
+          if (key === 'filenameTemplate') syncFilename();
+          else renderControl(key, settings[key]);
         }
         dependencies();
       }
@@ -107,17 +113,20 @@
   function range(key, title, description, min, max, step, unit) {
     const input = el('input', { id: key, type: 'range', min, max, step, 'aria-describedby': `${key}-hint` });
     const output = el('output', { for: key, class: 'value' });
-    input.addEventListener('input', () => { output.textContent = `${input.value} ${unit}`; });
+    input.addEventListener('input', () => {
+      output.textContent = input.value + ' ' + unit;
+      content.style.setProperty('--rail', Number(input.value) / 10 + '%');
+    });
     register(key, [input], () => Number(input.value));
     return row(key, title, description, el('div', { class: 'control range-control' }, input, output), true);
   }
-  function group(title, ...rows) { return el('section', { class: 'group' }, el('h2', {}, title), ...rows); }
   function dependencies() {
     const warning = document.getElementById('overwrite-warning');
     if (warning) warning.hidden = controls.get('duplicatePolicy').read() !== 'overwrite';
   }
   function onSettingsChanged(changes, area) {
     if (area !== 'local') return;
+    if (changes.downloadDirectoryResetAt || changes.downloadDirectoryChangedAt) refreshDirectory();
     for (const key of Object.keys(changes)) {
       if (!controls.has(key)) continue;
       const value = S.normalize({ [key]: changes[key].newValue })[key];
@@ -125,18 +134,17 @@
       observedChanges.set(key, (observedChanges.get(key) || 0) + 1);
       // Keep drafts stable, but retain the newest persisted baseline even
       // while this view is waiting for a save acknowledgement.
-      if (pending.has(key) || (key === 'filenameTemplate' && document.activeElement === filenameInput)) continue;
+      if (pending.has(key)) continue;
+      if (key === 'filenameTemplate') { syncFilename(); continue; }
       renderControl(key, value);
     }
-    dependencies();
-    if (document.activeElement !== filenameInput) updateSamples();
+    if (changes.duplicatePolicy) dependencies();
   }
-  function panel(key, title, description, ...children) {
-    const section = el('section', { id: `panel-${key}`, role: 'tabpanel', 'aria-labelledby': `tab-${key}`, tabindex: '0' },
-      el('div', { class: 'intro' }, el('h1', {}, title), hint(description)), ...children);
-    section.hidden = true;
-    panels.set(key, section);
-    return section;
+  function syncFilename() {
+    if (pending.has('filenameTemplate') || document.activeElement === filenameInput ||
+        filenameInput.getAttribute('aria-invalid') === 'true' || filenameInput.value === settings.filenameTemplate) return;
+    filenameInput.value = settings.filenameTemplate;
+    updateSamples();
   }
   function switchPanel(key) {
     for (const [name, section] of panels) section.hidden = name !== key;
@@ -146,43 +154,56 @@
       tab.tabIndex = selected ? 0 : -1;
     }
     content.scrollTop = 0;
+    if (key === 'downloads') refreshDirectory();
     history.replaceState(null, '', `${location.pathname}${location.search}#${key}`);
   }
-  async function pixivTab() {
+  const isFeed = tab => /\/bookmark_new_illust\.php$/i.test(new URL(tab.url).pathname);
+  async function pixivTabs() {
     const candidates = await chrome.tabs.query({ url: 'https://www.pixiv.net/*' });
-    return candidates.find(tab => tab.active) || candidates.find(tab => tab.url?.includes('/bookmark_new_illust.php')) || candidates[0];
+    const rank = tab => tab.discarded ? 0 : tab.active ? 3 : isFeed(tab) ? 2 : 1;
+    return candidates.filter(tab => tab.url && tab.id != null).sort((a, b) => rank(b) - rank(a));
   }
   async function openWorkbench() {
     try {
-      const candidates = await chrome.tabs.query({ url: 'https://www.pixiv.net/bookmark_new_illust.php*' });
-      if (candidates[0]) {
-        await chrome.tabs.update(candidates[0].id, { active: true });
-        await chrome.windows.update(candidates[0].windowId, { focused: true });
-        await chrome.tabs.sendMessage(candidates[0].id, { type: 'showWorkbench' }).catch(() => {});
+      const tab = (await pixivTabs()).find(isFeed);
+      if (tab) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true });
+        await chrome.tabs.sendMessage(tab.id, { type: 'showWorkbench' }).catch(() => {});
       } else await chrome.tabs.create({ url: 'https://www.pixiv.net/bookmark_new_illust.php' });
       if (!fullPage) window.close();
     } catch { setStatus(t('无法打开 Pixiv，请稍后重试', 'Could not open Pixiv. Try again.'), 'error'); }
   }
   async function directoryMessage(type) {
-    const target = await pixivTab();
-    if (!target) throw new Error('no-tab');
-    return new Promise((resolve, reject) => chrome.tabs.sendMessage(target.id, { type }, response => {
-      if (chrome.runtime.lastError || !response || response.error) reject(new Error('unavailable'));
-      else resolve(response);
-    }));
+    const tabs = await pixivTabs();
+    // Only reads are safe to retry when a tab closes during delivery.
+    if (type === 'resetDir') {
+      const target = tabs.find(tab => tab.id === folderTabId) || tabs.find(tab => !tab.discarded);
+      if (target) return chrome.tabs.sendMessage(target.id, { type });
+    } else for (const tab of tabs) {
+      if (tab.discarded) continue;
+      const result = await chrome.tabs.sendMessage(tab.id, { type }).catch(() => null);
+      if (result && !result.error) return { ...result, tabId: tab.id };
+    }
+    throw new Error('unavailable');
   }
   async function refreshDirectory() {
+    if (panels.get('downloads')?.hidden) return;
+    const revision = ++folderRevision;
     resetFolder.disabled = true;
     try {
       const response = await directoryMessage('getDirInfo');
+      if (revision !== folderRevision) return;
+      folderTabId = response.tabId;
       folderName.textContent = response.name || t('尚未选择下载目录', 'No download folder selected');
       folderHint.textContent = response.name && response.permission !== 'granted'
-        ? t('目录已记住，下次下载时需要重新授权。也可以在工作台右上角更换目录。', 'Folder remembered. Access is needed on the next download. Change it from the workbench toolbar.')
-        : t('点击工作台右上角的文件夹按钮选择或更换下载目录。', 'Choose or change your download folder using the folder button in the workbench toolbar.');
+        ? t('下次下载需要重新授权。', 'Grant access on your next download.')
+        : t('在工作台右上角点击文件夹图标选择目录。', 'Choose a folder from the workbench toolbar.');
       resetFolder.disabled = !response.name;
     } catch {
+      if (revision !== folderRevision) return;
       folderName.textContent = t('需要连接 Pixiv 页面', 'Connect a Pixiv page');
-      folderHint.textContent = t('打开 Pixiv 后重试；扩展更新后可能需要刷新该页面。', 'Open Pixiv and retry. After an extension update, refresh the Pixiv page.');
+      folderHint.textContent = t('打开或刷新 Pixiv 页面后重试。','Open or reload Pixiv and retry.');
     }
   }
   function updateSamples() {
@@ -190,115 +211,142 @@
     const errors = {
       empty: t('请输入文件名模板。', 'Enter a filename template.'),
       length: t('模板最多 160 个字符。', 'Use at most 160 characters.'),
-      token: t('请使用下方四种变量，检查花括号是否完整。', 'Use the four supported tokens with matching braces.'),
+      token: t('请检查变量和花括号。','Check tokens and braces.'),
       characters: t('不能包含路径分隔符或文件名非法字符。', 'Remove path separators or unsupported filename characters.')
     };
     filenameError.textContent = errors[error] || '';
     filenameError.hidden = !error;
+    singleSample.parentElement.hidden = Boolean(error);
     filenameInput.setAttribute('aria-invalid', String(Boolean(error)));
     if (error) { setStatus(t('模板未保存，请修正提示的问题', 'Template not saved. Correct the highlighted issue.'), 'error'); return false; }
     const work = { artist: t('青山', 'Aoyama'), title: t('夏日来信', 'Summer letter'), id: '12345678', pageUrls: [{ original: 'https://i.pximg.net/sample.jpg' }, { original: 'https://i.pximg.net/sample.jpg' }] };
-    singleSample.textContent = PixivPlusAPI.generateFilename({ ...work, pageCount: 1 }, 0, filenameInput.value.trim());
-    multiSample.textContent = PixivPlusAPI.generateFilename({ ...work, pageCount: 2 }, 1, filenameInput.value.trim());
+    singleSample.textContent = S.generateFilename({ ...work, pageCount: 1 }, 0, filenameInput.value.trim());
+    multiSample.textContent = S.generateFilename({ ...work, pageCount: 2 }, 1, filenameInput.value.trim());
     return true;
   }
   async function init() {
     settings = S.normalize(await request({ type: 'getSettings' }));
-    const expand = button(t('展开 ↗', 'Expand ↗'), () => chrome.runtime.openOptionsPage());
-    expand.hidden = fullPage;
-    returnButton = button(t('打开工作台 ↗', 'Open workbench ↗'), openWorkbench);
-    app.append(el('header', { class: 'header' }, el('span', { class: 'brand-icon', 'aria-hidden': 'true' }, '✦'),
-      el('div', { class: 'brand' }, el('strong', {}, 'PixivPlus'), el('small', {}, t('工作台设置', 'Workbench settings'))),
-      el('div', { class: 'header-actions' }, expand, returnButton)));
-    const nav = el('nav', { class: 'tabs', role: 'tablist', 'aria-label': t('设置分类', 'Settings categories'), 'aria-orientation': fullPage && innerWidth > 620 ? 'vertical' : 'horizontal' });
-    for (const [key, label] of [['browse', t('浏览', 'Browsing')], ['downloads', t('下载', 'Downloads')], ['files', t('文件命名', 'Filenames')]]) {
-      const tab = el('button', { type: 'button', class: 'tab', id: `tab-${key}`, role: 'tab', 'aria-controls': `panel-${key}`, 'aria-selected': 'false', 'data-panel': key, onclick: () => switchPanel(key) }, label);
-      tab.addEventListener('keydown', event => {
-        const index = tabs.indexOf(tab);
-        let next;
-        if (['ArrowRight', 'ArrowDown'].includes(event.key)) next = (index + 1) % tabs.length;
-        if (['ArrowLeft', 'ArrowUp'].includes(event.key)) next = (index + tabs.length - 1) % tabs.length;
-        if (event.key === 'Home') next = 0;
-        if (event.key === 'End') next = tabs.length - 1;
-        if (next !== undefined) { event.preventDefault(); tabs[next].click(); tabs[next].focus(); }
-      });
-      tabs.push(tab); nav.append(tab);
-    }
-    app.append(nav);
+    app.append(el('header', {},
+      el('img', { src: '../icons/icon48.png', alt: '' }), el('strong', {}, 'PixivPlus'),
+      fullPage ? null : button(t('展开', 'Expand'), () => chrome.runtime.openOptionsPage()),
+      button(t('打开工作台 ↗', 'Open workbench ↗'), openWorkbench, 'primary')));
+    const nav = el('nav', { class: 'tabs', role: 'tablist', 'aria-label': t('设置', 'Settings') });
     content = el('div', { class: 'content' });
-    const densityInputs = [];
-    const density = el('div', { class: 'control choice-grid', role: 'radiogroup', 'aria-labelledby': 'workbenchDensity-title' });
-    for (const [value, label] of [['filmstrip', t('一列 · 大图', '1 column')], ['balanced', t('两列 · 均衡', '2 columns')], ['compact', t('三列 · 紧凑', '3 columns')]]) {
-      const input = el('input', { type: 'radio', name: 'workbenchDensity', value });
-      densityInputs.push(input); density.append(el('label', { class: 'choice' }, input, label));
+    function addPanel(key, label, ...children) {
+      const tab = el('button', { class:'tab', id:`tab-${key}`, role:'tab', 'aria-controls':`panel-${key}`,
+        'data-panel':key, onclick: () => switchPanel(key) }, label);
+      tabs.push(tab);
+      nav.append(tab);
+      const panel = el('section', { id:`panel-${key}`, role:'tabpanel', 'aria-labelledby':tab.id }, ...children);
+      panels.set(key, panel);
+      content.append(panel);
     }
-    register('workbenchDensity', densityInputs, () => densityInputs.find(input => input.checked)?.value);
-    content.append(panel('browse', t('让浏览顺手一些', 'Make room for the artwork'), t('调整工作台作品流与原图加载。', 'Tune the workbench feed and original-image loading.'),
-      group(t('关注动态工作台', 'FOLLOWING FEED'),
-        row('workbenchDensity', t('作品流密度', 'Thumbnail density'), t('与工作台里的密度按钮同步。', 'Synced with the density control in the workbench.'), density, true),
-        range('workbenchLeftWidth', t('作品流宽度', 'Feed width'), t('也可以直接拖动工作台的分隔线。', 'You can also drag the divider in the workbench.'), 240, 520, 1, 'px'),
-        toggle('workbenchPreloadOriginals', t('自动加载本页原图', 'Preload page originals'), t('每件作品仅预加载首张原图，会增加流量。后台超过 10 分钟暂停，返回后继续。', 'Preload only the first original of each work. Uses more data. Pauses after 10 minutes in the background; resumes on return.'))),
-      hint(t('作品详情保留 5 分钟、最多 200 条；原图内存缓存每个标签页最多 128MB，10 分钟未使用自动释放。绿色细条代表首张原图可直接保存，刷新页面会清空。不会删除已读记录或下载文件。', 'Artwork details expire after 5 minutes (200 entries). Original bytes use up to 128MB per tab and expire after 10 idle minutes. A green strip means the first original is ready to save; reloading clears this cache. Read state and files are kept.')),
-      el('div', { class: 'shortcut-list' }, ...[['J / K', t('切换作品', 'Switch works')], ['← / →', t('作品翻页', 'Change page')], ['Space', t('专注模式', 'Focus mode')]].map(([key, label]) => el('span', {}, el('kbd', {}, key), ` ${label}`)))));
-    folderName = el('div', { class: 'folder-name' }, t('正在读取目录…', 'Checking folder…'));
+    nav.onkeydown = event => {
+      const index = tabs.indexOf(event.target);
+      const next = { ArrowLeft:index - 1, ArrowRight:index + 1, Home:0, End:-1 }[event.key];
+      if (typeof next !== 'number') return;
+      event.preventDefault();
+      const tab = tabs.at(next % tabs.length);
+      tab.click();
+      tab.focus();
+    };
+    const inputs = [];
+    const density = el('div', { class:'choice-grid', role:'radiogroup', 'aria-labelledby':'workbenchDensity-title' });
+    for (const [value,label] of [['filmstrip',t('一列','1 column')], ['balanced',t('两列','2 columns')], ['compact',t('三列','3 columns')]]) {
+      const input = el('input', { type:'radio', name:'workbenchDensity', value });
+      inputs.push(input);
+      const layout = el('div', { class:'layout', 'aria-hidden':'true' }, el('div', {}, ...Array.from({length:inputs.length * 4}, () => el('i'))));
+      layout.style.setProperty('--cols', inputs.length);
+      density.append(el('label', { class:'choice' }, input, layout, label));
+    }
+    register('workbenchDensity', inputs, () => inputs.find(input => input.checked).value);
+    addPanel('browse', t('浏览','Browsing'),
+      row('workbenchDensity', t('缩略图布局','Thumbnail layout'), '', density, true),
+      range('workbenchLeftWidth', t('作品流宽度','Feed width'), t('也可以在工作台拖动分隔线。','Or drag the divider in the workbench.'), 240, 520, 1, 'px'),
+      toggle('workbenchPreloadOriginals', t('自动预载原图','Preload originals'),
+        t('每件作品预载首张原图，会增加流量。每个标签页最多缓存 128 MB，闲置 10 分钟后释放。','Loads the first original of each work. Uses extra data and caches up to 128 MB per tab for 10 idle minutes.')),
+      el('div', { class:'shortcut-list' }, ...[['J / K',t('切换作品','Artwork')],['← / →',t('翻页','Page')],['Space',t('专注','Focus')],['/',t('搜索','Search')]].map(([key,label]) => el('span', {}, el('kbd', {}, key), ' ' + label))));
+    folderName = el('div', { class:'folder-name' }, t('读取目录…', 'Checking folder…'));
     folderHint = hint('');
     resetFolder = button(t('忘记目录', 'Forget folder'), async () => {
       resetFolder.disabled = true;
       try {
         const response = await directoryMessage('resetDir');
-        if (!response.ok) throw new Error('reset');
-        setStatus(t('目录已忘记，已下载文件保留', 'Folder forgotten. Downloaded files are kept.'));
+        if (!response.ok) throw new Error();
+        setStatus(t('已忘记目录，文件已保留', 'Folder forgotten. Files kept.'));
         await refreshDirectory();
-      } catch { setStatus(t('未能重置目录，请刷新 Pixiv 后重试', 'Could not reset folder. Refresh Pixiv and retry.'), 'error'); resetFolder.disabled = false; }
+      } catch {
+        setStatus(t('请刷新 Pixiv 后重试','Refresh Pixiv and retry.'),'error');
+        resetFolder.disabled = false;
+      }
     });
     resetFolder.disabled = true;
-    const overwriteWarning = el('p', { class: 'notice', id: 'overwrite-warning', hidden: '' }, t('覆盖会替换下载目录中的同名文件。建议使用「跳过」或「自动重命名」。', 'Overwrite replaces files with the same name. Skip or auto rename preserves existing files.'));
-    content.append(panel('downloads', t('下载，有迹可循', 'Keep downloads in order'), t('进度会显示在工作台底栏，设置会同步到已打开的页面。', 'Progress lives in the workbench footer. Settings sync across open pages.'),
-      group(t('保存位置', 'SAVE LOCATION'), el('div', { class: 'row stack' }, folderName, folderHint,
-        el('div', { class: 'folder-actions' }, button(t('前往 Pixiv 选择', 'Choose on Pixiv ↗'), openWorkbench, 'primary'), button(t('刷新状态', 'Refresh'), refreshDirectory), resetFolder))),
-      group(t('下载行为', 'DOWNLOAD BEHAVIOR'),
-        select('downloadConcurrency', t('同时下载', 'Concurrent downloads'), t('较低并发更适合不稳定的网络。', 'Lower concurrency works better on unstable connections.'), [1,2,3,4,5,6].map(n => [String(n), t(`${n} 个任务`, `${n} tasks`)])),
-        select('duplicatePolicy', t('遇到同名文件', 'Existing filenames'), t('按下载目录中的实际文件处理。', 'Checks the actual files in your download folder.'), [['skip', t('跳过', 'Skip')], ['rename', t('自动重命名', 'Auto rename')], ['overwrite', t('覆盖', 'Overwrite')]]),
-        select('multiDownloadDefault', t('下载多图作品', 'Multi-page works'), t('作品级下载按钮的默认行为。', 'Default behavior of the artwork download button.'), [['ask', t('先选择页码', 'Choose pages')], ['all', t('下载全部', 'Download all')]])), overwriteWarning,
-      el('p', { class: 'notice' }, t('首次下载会请求目录访问权限，建议选择专用下载文件夹。授权属于 Pixiv 站点；忘记目录不等于撤销浏览器权限。取消选择不会启动下载或退回浏览器下载器。已排队任务保留原目录，新任务使用新目录。', 'Choose a dedicated download folder. Access belongs to the Pixiv site origin; forgetting a folder does not revoke browser permissions. Cancelling starts no download and never falls back to browser downloads. Queued tasks keep their original folder; new tasks use the new folder.'))));
-    filenameInput = el('input', { class: 'text-input', type: 'text', id: 'filenameTemplate', maxlength: '160', spellcheck: 'false', autocomplete: 'off', 'aria-describedby': 'filenameTemplate-hint filename-error' });
-    controls.set('filenameTemplate', { inputs: [filenameInput], read: () => filenameInput.value });
-    filenameError = el('p', { class: 'error', id: 'filename-error', role: 'alert', hidden: '' });
-    singleSample = el('div', { class: 'sample-name' }); multiSample = el('div', { class: 'sample-name' });
-    filenameInput.addEventListener('input', () => {
-      if (updateSamples()) save({ filenameTemplate: filenameInput.value });
-      else pending.delete('filenameTemplate'); // Protect the newer draft from an earlier write's rollback.
-    });
-    const tokens = el('div', { class: 'tokens' });
-    for (const [token, label] of [['artist', t('作者', 'Artist')], ['title', t('标题', 'Title')], ['id', t('作品 ID', 'Artwork ID')], ['page', t('页码', 'Page suffix')]]) {
-      tokens.append(el('button', { type: 'button', class: 'token', title: label, 'aria-label': `${label} {${token}}`, onclick: () => {
-        const start = filenameInput.selectionStart ?? filenameInput.value.length;
-        const end = filenameInput.selectionEnd ?? start;
-        filenameInput.setRangeText(`{${token}}`, start, end, 'end');
-        filenameInput.focus(); filenameInput.dispatchEvent(new Event('input'));
-      } }, `{${token}}`));
+    addPanel('downloads', t('下载','Downloads'),
+      el('div', { class:'row stack' }, folderName, folderHint,
+        el('div', { class:'folder-actions' }, button(t('前往 Pixiv ↗', 'Go to Pixiv ↗'), openWorkbench), button(t('刷新', 'Refresh'), refreshDirectory), resetFolder)),
+      select('downloadConcurrency', t('同时下载','Concurrent files'), t('网络不稳定时建议调低。','Reduce on slow networks.'), [1,2,3,4,5,6].map(n => [n, String(n)])),
+      select('duplicatePolicy', t('文件重名时','Existing files'), '', [['skip',t('跳过','Skip')], ['rename',t('自动重命名','Auto rename')], ['overwrite',t('覆盖','Overwrite')]]),
+      el('p', { class:'notice', id:'overwrite-warning', hidden:'' }, t('覆盖会替换同名文件，原文件将丢失。','Overwrite replaces existing files with the same name.')),
+      select('multiDownloadDefault', t('多页作品','Multi-page works'), '', [['ask',t('先选择页码','Choose pages')], ['all',t('下载全部','Download all')]]),
+      el('p', { class:'notice' }, t('建议使用专用目录。忘记目录会保留文件和 Pixiv 站点权限，已排队任务仍写入原目录。','Use a dedicated folder. Forgetting it keeps files and Pixiv permissions. Queued files still go to the original folder.')));
+
+    filenameInput = el('input', { class:'text-input', type:'text', id:'filenameTemplate', maxlength:160, spellcheck:false, autocomplete:'off', 'aria-describedby':'filenameTemplate-hint filename-error' });
+    controls.set('filenameTemplate', { inputs:[filenameInput] });
+    filenameError = el('p', { class:'error', id:'filename-error', role:'alert', hidden:'' });
+    singleSample = el('div', { class:'sample-name' });
+    multiSample = el('div', { class:'sample-name' });
+    // Some IMEs send only composing input events, others send a final input
+    // after compositionend. Persist the committed string exactly once.
+    let lastEdit;
+    const editTemplate = event => {
+      if (event.isComposing) return;
+      if (!updateSamples()) return;
+      const value = filenameInput.value.trim();
+      if (pending.has('filenameTemplate')) {
+        if (value === lastEdit) return;
+      } else if (value === settings.filenameTemplate) {
+        setStatus(t('已保存', 'Saved'));
+        return;
+      }
+      lastEdit = value;
+      save({ filenameTemplate:value });
+    };
+    filenameInput.addEventListener('input', editTemplate);
+    filenameInput.addEventListener('compositionend', editTemplate);
+    filenameInput.onkeydown = event => { if (event.key === 'Enter') editTemplate(event); };
+    filenameInput.onblur = syncFilename;
+    const tokens = el('div', { class:'tokens' });
+    for (const [token,label] of [['artist',t('作者','Artist')],['title',t('标题','Title')],['id',t('作品 ID','Artwork ID')],['page',t('页码','Page suffix')]]) {
+      const value = '{' + token + '}';
+      const insert = button(value, () => {
+        filenameInput.setRangeText(value, filenameInput.selectionStart, filenameInput.selectionEnd, 'end');
+        filenameInput.focus();
+        filenameInput.dispatchEvent(new Event('input'));
+      }, 'token');
+      insert.title = label;
+      insert.setAttribute('aria-label', label + ' ' + value);
+      tokens.append(insert);
     }
-    content.append(panel('files', t('保存时就整理好', 'Name it once. Find it later.'), t('用作品信息命名，预览与实际下载使用同一套规则。', 'Build filenames from artwork details. These examples use the download naming rules.'),
-      group(t('文件命名', 'FILENAMES'), row('filenameTemplate', t('命名模板', 'Filename template'), t('点击变量插入。多图会自动补充页码，无需填写扩展名。', 'Click a token to insert. Multi-page works get a page suffix automatically. Omit the file extension.'),
-        el('div', { class: 'control' }, filenameInput, filenameError, tokens,
-          el('div', { class: 'samples', 'aria-live': 'polite' }, el('div', { class: 'sample-label' }, t('单图作品', 'Single image')), singleSample,
-            el('div', { class: 'sample-label' }, t('多图作品 · 第 2 页', 'Multi-page work · page 2')), multiSample)), true)),
-      group(t('图片元数据', 'IMAGE METADATA'), toggle('embedTags', t('写入 Pixiv 标签', 'Embed Pixiv tags'), t('将标签写入 PNG / JPEG 元数据，不改变画面。其他格式保持原样。', 'Write tags into PNG / JPEG metadata without altering the image. Other formats stay unchanged.'))),
-      el('div', { class: 'reset-row' }, hint(t('仅恢复命名模板，保留其他偏好。', 'Only resets the filename template.')), button(t('恢复默认命名', 'Reset filename'), () => {
-        filenameInput.value = S.defaults.filenameTemplate;
-        updateSamples(); save({ filenameTemplate: S.defaults.filenameTemplate });
-      }, 'quiet'))));
-    app.append(content);
-    status = el('span', { class: 'status', role: 'status', 'aria-live': 'polite' }, t('设置已同步', 'Settings synced'));
-    app.append(el('footer', { class: 'footer' }, status, el('span', {}, `PixivPlus ${chrome.runtime.getManifest().version}`)));
-    for (const [key, value] of Object.entries(settings)) renderControl(key, value);
-    dependencies(); updateSamples();
+    tokens.append(button(t('恢复默认', 'Reset'), () => {
+      filenameInput.value = S.defaults.filenameTemplate;
+      filenameInput.dispatchEvent(new Event('input'));
+    }, 'quiet'));
+    addPanel('files', t('文件命名', 'Filenames'),
+      row('filenameTemplate', t('命名模板', 'Filename template'), t('点击插入变量。自动补齐多图页码和扩展名。', 'Insert tokens below. Page suffixes and extensions are automatic.'),
+        el('div', {}, filenameInput, filenameError, tokens,
+          el('div', {class:'samples', 'aria-live':'polite'}, el('span',{},t('单图','Single')), singleSample, el('span',{},t('第 2 页','Page 2')), multiSample)), true),
+      toggle('embedTags', t('写入 Pixiv 标签', 'Embed Pixiv tags'), t('写入 PNG 和 JPEG 的元数据，保留原始画质。', 'Adds metadata to PNG and JPEG files without re-encoding.')));
+    status = el('span', {class:'status',role:'status'}, t('更改自动保存', 'Changes save automatically'));
+    app.append(nav, content, el('footer', {}, status, el('span', {}, 'v' + chrome.runtime.getManifest().version)));
+    for (const [key,value] of Object.entries(settings)) renderControl(key,value);
+    dependencies();
+    updateSamples();
     switchPanel(panels.has(location.hash.slice(1)) ? location.hash.slice(1) : 'browse');
     app.setAttribute('aria-busy', 'false');
-    refreshDirectory();
     window.addEventListener('focus', refreshDirectory);
     chrome.storage.onChanged.addListener(onSettingsChanged);
   }
+
   init().catch(() => {
     app.replaceChildren(el('div', { class: 'load-error', role: 'alert' }, el('h1', {}, t('设置暂时无法加载', 'Settings could not load')),
       hint(t('请确认扩展已启用，然后重试。', 'Check that the extension is enabled, then try again.')),

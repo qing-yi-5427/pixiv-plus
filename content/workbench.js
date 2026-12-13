@@ -8,7 +8,10 @@
   const model = window.PixivPlusWorkbenchModel;
   const SEEN_WORKS_STORAGE_KEY = 'workbenchSeenWorkIds';
   const store = model.createStore();
-  const sourceCards = new Map();
+  const sourceLinks = new Map();
+  let previousPageLinks = new WeakMap();
+  let feedObserver, feedKey = null, unreadCount = 0, cachedCount = 0;
+  const originalIdsByUrl = new Map();
   const thumbElements = new Map();
   // Lightweight per-feed completion markers are not image/metadata caches.
   // Keep them across memory cleanup so automatic preload never loops.
@@ -21,6 +24,8 @@
   let imageDragActive = false;
   let dragObjectUrl = null;
   let dragReleaseTimer = null;
+  // The pre-2.6 array stays readable without rewriting or deleting it.
+  const seenLists = new Map([[SEEN_WORKS_STORAGE_KEY, []]]);
   const seenWorkIds = new Set();
   const pendingSeenIds = new Set();
   const bookmarkRequests = new Set();
@@ -35,10 +40,9 @@
   let loading = null;
   let error = null;
   let title = null;
-  let artist = null;
+  let poster, search, thumbObserver;
   let facts = null;
   let tags = null;
-  let details = null;
   let pageLabel = null;
   let feedPageInput = null;
   let feedPrevButton = null;
@@ -61,18 +65,17 @@
   let scanQueued = false;
   let nativeLoadRequested = false;
   let leftWidth = 340;
-  let density = 'balanced';
+  let density = 'balanced', allPages = false;
   let zoom = 1;
   let panX = 0;
   let panY = 0;
   let pointerStart = null;
-  let infoPositionQueued = false;
+  let transformQueued = false, imageWidth = 0, imageHeight = 0;
   let preloadOriginalsByDefault = false;
   let originalMode = false;
   let preloadRun = null;
   let preloadController = null;
   let autoPreloadTimer = null;
-  let manualPreloadRequested = false;
   const BACKGROUND_IDLE_MS = 10 * 60 * 1000;
   let hiddenSince = document.hidden ? Date.now() : null;
   let backgroundIdleTimer = null;
@@ -80,41 +83,55 @@
   let nextPrefetchController = null;
   let nextPrefetchCancel = null;
 
-  const t = (key, fallback) => chrome.i18n.getMessage(key) || fallback;
+  const ui = window.PixivPlusUI;
+  const t = (cn, en) => ui?.zh ? cn : en;
+  const $ = id => shadow?.getElementById('ppw-' + id);
 
   function isWorkbenchRoute() {
-    return location.pathname === ROUTE;
+    return location.pathname === ROUTE || /^\/[a-z]{2}(?:-[a-z]{2})?\/bookmark_new_illust\.php$/i.test(location.pathname);
   }
 
   function init() {
+    feedObserver = new MutationObserver(observeChanges);
     window.PixivPlusOriginalCache.subscribe((url, state) => {
-      for (const [id, value] of originalStates) {
-        if (value.url === url) setOriginalState(id, { state, progress: state === 'cached' ? 100 : 0 });
-      }
-      if (!preloadRun && originalStates.size) updatePreloadButton(0, 0, 'ready');
+      const ids = originalIdsByUrl.get(url);
+      if (!ids) return;
+      for (const id of ids) setOriginalState(id, { state, progress: state === 'cached' ? 100 : 0 });
+      if (!preloadRun && loadOriginalsButton?.dataset.i !== 'play') updatePreloadButton(0, 0, 'ready');
     });
     chrome.runtime.onMessage.addListener((message, _sender, respond) => {
       if (message.type !== 'showWorkbench') return;
-      showWorkbench();
+      syncRoute();
       respond({ active: workspaceVisible });
     });
+    for (const key of PixivPlusSettings.seenBuckets) seenLists.set(key, []);
     chrome.storage.local.get({
       workbenchLeftWidth: 340,
-      workbenchDensity: 'balanced',
+      workbenchDensity: 'balanced', multiDownloadDefault: 'ask',
       workbenchPreloadOriginals: false,
-      [SEEN_WORKS_STORAGE_KEY]: []
+      ...Object.fromEntries(seenLists)
     }, settings => {
+      settings ||= {};
       leftWidth = clamp(Number(settings.workbenchLeftWidth) || 340, 240, 520);
       density = ['compact', 'balanced', 'filmstrip'].includes(settings.workbenchDensity)
         ? settings.workbenchDensity
         : 'balanced';
+      allPages = settings.multiDownloadDefault === 'all';
       preloadOriginalsByDefault = settings.workbenchPreloadOriginals === true;
       originalMode = preloadOriginalsByDefault;
-      replaceSeenWorkIds(settings[SEEN_WORKS_STORAGE_KEY]);
+      for (const key of seenLists.keys()) {
+        if (Array.isArray(settings[key])) seenLists.set(key, settings[key]);
+      }
+      replaceSeenWorkIds();
       syncRoute();
     });
 
-    chrome.storage.onChanged.addListener(changes => {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area && area !== 'local') return;
+      if (changes.multiDownloadDefault) {
+        allPages = changes.multiDownloadDefault.newValue === 'all';
+        if (currentInfo) renderInfo();
+      }
       if (changes.workbenchDensity) {
         const value = changes.workbenchDensity.newValue;
         density = ['compact', 'balanced', 'filmstrip'].includes(value) ? value : 'balanced';
@@ -123,67 +140,134 @@
       if (changes.workbenchLeftWidth) {
         leftWidth = clamp(Number(changes.workbenchLeftWidth.newValue) || 340, 240, 520);
         shell?.style.setProperty('--ppw-left-width', `${leftWidth}px`);
+        $('resizer')?.setAttribute('aria-valuenow', String(leftWidth));
       }
-      if (changes[SEEN_WORKS_STORAGE_KEY]) {
-        replaceSeenWorkIds(changes[SEEN_WORKS_STORAGE_KEY].newValue);
-        syncSeenState();
+      let rebuild = false;
+      for (const key of Object.keys(changes)) {
+        if (!seenLists.has(key)) continue;
+        const value = changes[key].newValue;
+        seenLists.set(key, Array.isArray(value) ? value : []);
+        if (!rebuild) rebuild = syncSeenChanges(changes[key]);
       }
+      if (rebuild) { replaceSeenWorkIds(); syncSeenState(); }
       if (changes.workbenchPreloadOriginals) {
         preloadOriginalsByDefault = changes.workbenchPreloadOriginals.newValue === true;
         if (preloadOriginalsByDefault) {
           originalMode = true;
           scheduleAutoOriginalPreload();
-        } else {
-          manualPreloadRequested = false;
-          stopBackgroundLoading();
-        }
+        } else pauseOriginals('idle');
       }
     });
 
-    const observer = new MutationObserver(mutations => {
-      if (!isWorkbenchRoute()) return;
-      if (mutations.some(mutation => mutation.addedNodes.length > 0)) scheduleScan();
-    });
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-
+    // The Navigation API also observes pushState/replaceState in the page's
+    // main world. Older browsers only need a cheap URL check as a fallback.
+    if (window.navigation) window.navigation.addEventListener('currententrychange', syncRoute);
+    else {
+      let lastPath = location.pathname + location.search;
+      setInterval(() => {
+        const path = location.pathname + location.search;
+        if (lastPath !== path) { lastPath = path; syncRoute(); }
+      }, 800);
+    }
     window.addEventListener('popstate', syncRoute);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', () => {
       pageSuspended = true;
+      feedObserver.disconnect();
       releaseDragExport();
-      previewController?.abort();
+      cancelPreview();
       clearTimeout(backgroundIdleTimer);
       stopBackgroundLoading();
     });
     window.addEventListener('pageshow', () => {
       pageSuspended = false;
-      const wasVisible = workspaceVisible;
+      if (isWorkbenchRoute() && workspaceVisible) {
+        feedObserver.observe(document.documentElement, observationOptions);
+        scheduleScan();
+        if (currentInfo) showPage(currentPage);
+      }
       syncRoute();
-      if (wasVisible && workspaceVisible && currentInfo) showPage(currentPage);
       onVisibilityChange();
     });
     onVisibilityChange();
-    setInterval(syncRoute, 800);
   }
 
+  const observationOptions = {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ['href', 'src', 'srcset', 'data-src', 'alt', 'aria-label']
+    };
   function syncRoute() {
     if (pageSuspended) return;
     if (!isWorkbenchRoute()) {
+      feedObserver?.disconnect();
       deactivate();
       return;
     }
-    ensureUI();
-    if (!workspaceVisible) showWorkbench();
+    const key = location.pathname + location.search;
+    if (feedKey !== key) {
+      if (feedKey !== null) {
+        previousPageLinks = new WeakMap();
+        // pushState can precede the render of the next page. Don't discover
+        // the old page a second time while Pixiv still has it mounted.
+        const params = path => new URL(path, location.href).searchParams;
+        const before = params(feedKey), after = params(key);
+        if (['p', 'mode'].some(name => before.get(name) !== after.get(name))) {
+          for (const [id, ref] of sourceLinks) {
+            const link = ref.deref();
+            if (link?.isConnected) previousPageLinks.set(link, id);
+          }
+        }
+        resetFeed();
+      }
+      feedKey = key;
+    } else if (workspaceVisible && host?.isConnected) return;
+    else if (store.size && !Array.from(sourceLinks).some(([id, ref]) => {
+      const link = ref.deref();
+      return link?.isConnected && model.extractWorkId(link.href) === id;
+    })) resetFeed();
+    feedObserver.observe(document.documentElement, observationOptions);
+    if (store.size) showWorkbench();
+    // Keep native sign-in, error and empty states reachable until cards exist.
     scheduleScan();
   }
 
+  function resetFeed() {
+    deactivate();
+    dirtyLinks.clear();
+    nativeLoadRequested = false;
+    requestVersion++;
+    store.clear();
+    sourceLinks.clear();
+    thumbElements.clear();
+    originalStates.clear();
+    originalIdsByUrl.clear();
+    preloadedOriginalWorkIds.clear();
+    failedOriginalWorkIds.clear();
+    cachedCount = 0;
+    currentInfo = currentWorkId = null;
+    currentPage = unreadCount = 0;
+    originalMode = preloadOriginalsByDefault;
+    if (!shell) return;
+    if (focusMode) toggleFocus();
+    setBatchMode(false);
+    thumbObserver.disconnect();
+    search.value = '';
+    $('filter').value = 'all';
+    feed.replaceChildren(emptyState);
+    feed.scrollTop = 0;
+    emptyState.hidden = false;
+    updatePreloadButton(0, 0, 'idle');
+  }
+
   function ensureUI() {
-    if (host) return;
+    if (host) {
+      if (!host.isConnected) document.documentElement.appendChild(host);
+      return;
+    }
     host = document.createElement('div');
     host.id = 'pixivplus-workbench-host';
     host.style.cssText = 'position:fixed;inset:0;z-index:2147483600;pointer-events:none;';
     shadow = host.attachShadow({ mode: 'open' });
-    createStyles();
     createMarkup();
     bindEvents();
     document.documentElement.appendChild(host);
@@ -191,334 +275,309 @@
     shell.style.setProperty('--ppw-left-width', `${leftWidth}px`);
   }
 
-  function createStyles() {
-    const style = document.createElement('style');
-    style.textContent = `
-      :host { color-scheme: light dark; }
-      * { box-sizing: border-box; }
-      [hidden] { display:none!important; }
-      button, select { font: inherit; }
-      .ppw-shell {
-        --ppw-bg:#f4f5f7;--ppw-surface:#fff;--ppw-soft:#eef0f3;--ppw-text:#24272d;
-        --ppw-muted:#737984;--ppw-line:#e1e4e9;--ppw-blue:#0096fa;--ppw-blue-soft:#e7f5ff;
-        --ppw-danger:#d9365b;--ppw-success:#0b9963;
-        position:absolute;inset:0;display:flex;flex-direction:column;pointer-events:auto;
-        background:var(--ppw-bg);color:var(--ppw-text);
-        font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-      }
-      @media (prefers-color-scheme: dark) {
-        .ppw-shell {
-          --ppw-bg:#0f1115;--ppw-surface:#17191f;--ppw-soft:#22252c;--ppw-text:#eff1f4;
-          --ppw-muted:#9aa1ad;--ppw-line:#2d3139;--ppw-blue:#35a9ff;--ppw-blue-soft:#12354d;
-          --ppw-danger:#ff6682;--ppw-success:#4bd79b;
-        }
-      }
-      .ppw-shell[hidden] { display:none; }
-      .ppw-topbar {
-        height:58px;flex:0 0 58px;display:flex;align-items:center;gap:12px;padding:0 14px;
-        background:var(--ppw-surface);border-bottom:1px solid var(--ppw-line);
-      }
-      .ppw-brand { display:flex;align-items:center;gap:8px;font-weight:600;white-space:nowrap; }
-      .ppw-logo { width:28px;height:28px;display:grid;place-items:center;border-radius:9px;background:var(--ppw-blue-soft);color:var(--ppw-blue); }
-      .ppw-route-title { font-weight:600;white-space:nowrap; }
-      .ppw-summary { color:var(--ppw-muted);white-space:nowrap; }
-      .ppw-spacer { flex:1; }
-      .ppw-button, .ppw-icon-button, .ppw-select {
-        min-height:34px;border:1px solid var(--ppw-line);border-radius:8px;background:var(--ppw-surface);
-        color:var(--ppw-text);cursor:pointer;
-      }
-      .ppw-button { padding:0 11px;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap; }
-      .ppw-icon-button { width:34px;padding:0;display:grid;place-items:center;font-size:17px; }
-      .ppw-button:hover, .ppw-icon-button:hover { background:var(--ppw-soft); }
-      .ppw-button.primary { border-color:var(--ppw-blue);background:var(--ppw-blue);color:#fff; }
-      .ppw-button.primary:hover { filter:brightness(.96); }
-      .ppw-button.active { border-color:var(--ppw-blue);color:var(--ppw-blue);background:var(--ppw-blue-soft); }
-      .ppw-button.loading { cursor:progress; }
-      .ppw-button:disabled { cursor:default;opacity:.62; }
-      .ppw-select { padding:0 30px 0 10px; }
-      .ppw-body { min-height:0;overflow:hidden;flex:1;display:grid;grid-template-columns:var(--ppw-left-width) 5px minmax(0,1fr);grid-template-rows:minmax(0,1fr); }
-      .ppw-browser { min-width:0;min-height:0;overflow:hidden;display:flex;flex-direction:column;background:var(--ppw-surface); }
-      .ppw-browser-head { height:52px;flex:0 0 52px;display:flex;align-items:center;gap:8px;padding:0 11px;border-bottom:1px solid var(--ppw-line); }
-      .ppw-browser-head strong { font-weight:600; }
-      .ppw-count { color:var(--ppw-muted);margin-right:auto; }
-      .ppw-feed { min-height:0;flex:1;overflow:auto;padding:9px;display:flex;flex-wrap:wrap;align-content:flex-start;gap:8px;overscroll-behavior:contain; }
-      .ppw-empty { flex:0 0 100%;min-height:220px;display:grid;place-items:center;text-align:center;color:var(--ppw-muted);padding:30px; }
-      .ppw-thumb {
-        position:relative;flex:0 0 calc(50% - 4px);width:auto;height:auto;aspect-ratio:1/1;overflow:hidden;padding:0;
-        border:2px solid transparent;border-radius:9px;background:var(--ppw-soft);cursor:pointer;
-      }
-      .ppw-shell[data-density="compact"] .ppw-thumb { flex-basis:calc(33.333333% - 5.333334px); }
-      .ppw-shell[data-density="filmstrip"] .ppw-thumb { flex-basis:100%; }
-      .ppw-thumb:hover { filter:brightness(.97); }
-      .ppw-thumb.selected { border-color:var(--ppw-blue);box-shadow:0 0 0 2px var(--ppw-blue-soft); }
-      .ppw-thumb.batch-selected { border-color:var(--ppw-success);box-shadow:0 0 0 2px var(--ppw-soft); }
-      .ppw-thumb img { width:100%;height:auto;aspect-ratio:1/1;display:block;object-fit:cover;background:var(--ppw-soft); }
-      .ppw-cache-progress { position:absolute;inset:auto 0 0;height:3px;background:rgb(255 255 255/.3);pointer-events:none; }
-      .ppw-cache-progress i { display:block;height:100%;width:var(--progress,0%);background:var(--ppw-blue); }
-      .ppw-cache-progress[data-state="cached"] i { width:100%;background:var(--ppw-success); }
-      .ppw-cache-progress[data-state="failed"] i { width:100%;background:#efaa38; }
-      .ppw-cache-progress[data-state="released"] i,.ppw-cache-progress[data-state="paused"] i { width:100%;background:#9198a2; }
-      .ppw-cache-progress[data-state="loading"][data-indeterminate="true"] i { width:30%;animation:ppw-progress 1.2s ease-in-out infinite alternate; }
-      .ppw-cache-progress[data-state="cached"]::after,.ppw-cache-progress[data-state="failed"]::after { position:absolute;right:4px;bottom:5px;width:15px;height:15px;display:grid;place-items:center;border-radius:50%;background:#17232de0;color:white;font-size:11px;content:"✓"; }
-      .ppw-cache-progress[data-state="failed"]::after { content:"!";color:#efaa38; }
-      .ppw-thumb[data-original-state] .ppw-thumb-label { padding-right:23px; }
-      @keyframes ppw-progress { from { transform:translateX(0); } to { transform:translateX(230%); } }
-      @media (prefers-reduced-motion:reduce) { .ppw-cache-progress i { animation:none!important; } }
-      .ppw-thumb-label { position:absolute;inset:auto 0 0;padding:20px 7px 6px;color:#fff;background:linear-gradient(transparent,rgb(0 0 0/.75));text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px; }
-      .ppw-unread { position:absolute;top:7px;left:7px;width:8px;height:8px;border-radius:50%;background:var(--ppw-blue);box-shadow:0 0 0 2px #fff; }
-      .ppw-badge { position:absolute;top:6px;right:6px;padding:2px 6px;border-radius:6px;background:rgb(0 0 0/.7);color:#fff;font-size:11px; }
-      .ppw-check { position:absolute;top:6px;left:6px;width:21px;height:21px;display:none;place-items:center;border-radius:50%;background:rgb(0 0 0/.62);color:#fff;border:1px solid rgb(255 255 255/.75); }
-      .batch .ppw-check { display:grid; }
-      .batch .ppw-unread { display:none; }
-      .ppw-thumb.batch-selected .ppw-check { background:var(--ppw-success);border-color:var(--ppw-success); }
-      .ppw-feed-pager { height:46px;flex:0 0 46px;display:flex;align-items:center;justify-content:center;gap:7px;padding:6px 9px;border-top:1px solid var(--ppw-line);background:var(--ppw-surface); }
-      .ppw-feed-page-label { display:flex;align-items:center;gap:5px;color:var(--ppw-muted);font-size:12px;white-space:nowrap; }
-      .ppw-feed-page-input { width:48px;height:32px;padding:0;border:1px solid var(--ppw-line);border-radius:7px;background:var(--ppw-surface);color:var(--ppw-text);text-align:center;font:inherit;line-height:30px;font-variant-numeric:tabular-nums;appearance:textfield; }
-      .ppw-feed-page-input:focus { outline:2px solid var(--ppw-blue-soft);border-color:var(--ppw-blue); }
-      .ppw-resizer { background:var(--ppw-line);cursor:col-resize;position:relative; }
-      .ppw-resizer:hover::after, .ppw-resizer.dragging::after { content:"";position:absolute;inset:0 -2px;background:var(--ppw-blue); }
-      .ppw-viewer { min-width:0;min-height:0;display:flex;flex-direction:column;position:relative;background:var(--ppw-bg); }
-      .ppw-view-head { height:52px;flex:0 0 52px;display:flex;align-items:center;gap:7px;padding:0 12px;background:var(--ppw-surface);border-bottom:1px solid var(--ppw-line); }
-      .ppw-current-title { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;margin-right:auto; }
-      .ppw-stage { position:relative;min-height:0;flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:26px 54px;background:radial-gradient(circle at center,var(--ppw-surface),var(--ppw-bg) 75%);touch-action:none; }
-      .ppw-image { display:block;max-width:100%;max-height:100%;object-fit:contain;transform-origin:center;user-select:none;-webkit-user-drag:element;cursor:grab;box-shadow:0 18px 48px rgb(0 0 0/.22); }
-      .ppw-stage[data-panning="true"],.ppw-stage[data-panning="true"] .ppw-image { cursor:grabbing; }
-      .ppw-image[hidden] { display:none; }
-      .ppw-loading, .ppw-error { position:absolute;inset:0;display:grid;place-items:center;color:var(--ppw-muted);text-align:center;padding:30px; }
-      .ppw-loading[hidden], .ppw-error[hidden] { display:none; }
-      .ppw-spinner { width:28px;height:28px;border:3px solid var(--ppw-line);border-top-color:var(--ppw-blue);border-radius:50%;animation:ppw-spin .8s linear infinite; }
-      @keyframes ppw-spin { to { transform:rotate(360deg); } }
-      .ppw-work-nav { position:absolute;top:50%;translate:0 -50%;width:38px;height:54px;border:0;border-radius:10px;background:var(--ppw-surface);color:var(--ppw-text);box-shadow:0 6px 18px rgb(0 0 0/.16);cursor:pointer;font-size:24px; }
-      .ppw-work-prev { left:11px; }.ppw-work-next { right:11px; }
-      .ppw-page-nav { position:absolute;left:50%;bottom:12px;translate:-50% 0;display:flex;align-items:center;gap:7px;padding:4px;border-radius:9px;background:var(--ppw-surface);box-shadow:0 6px 18px rgb(0 0 0/.16); }
-      .ppw-page-nav[hidden] { display:none; }
-      .ppw-page-label { min-width:52px;text-align:center;color:var(--ppw-muted);font-variant-numeric:tabular-nums; }
-      .ppw-zoom { position:absolute;right:12px;bottom:12px;display:flex;gap:4px;padding:4px;border-radius:9px;background:var(--ppw-surface);box-shadow:0 6px 18px rgb(0 0 0/.16); }
-      .ppw-details {
-        position:absolute;z-index:3;min-height:0;display:grid;grid-template-columns:32px minmax(0,1fr);
-        align-items:center;gap:8px;padding:9px;border:1px solid color-mix(in srgb,var(--ppw-line) 68%,transparent);
-        border-radius:12px;background:color-mix(in srgb,var(--ppw-surface) 72%,transparent);
-        box-shadow:0 8px 24px rgb(20 28 40/.1),inset 0 1px 0 rgb(255 255 255/.26);
-        backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2);
-        opacity:.78;transition:opacity .16s ease,background .16s ease,box-shadow .16s ease;
-      }
-      .ppw-details:hover,.ppw-details:focus-within { opacity:1;background:color-mix(in srgb,var(--ppw-surface) 88%,transparent);box-shadow:0 10px 30px rgb(20 28 40/.15); }
-      .ppw-details[data-placement="bottom"] { grid-template-columns:32px minmax(130px,1fr) auto; }
-      .ppw-details[data-overlay="true"] { background:color-mix(in srgb,var(--ppw-surface) 86%,transparent); }
-      .ppw-avatar { width:32px;height:32px;flex:0 0 auto;border-radius:10px;display:grid;place-items:center;background:var(--ppw-blue-soft);color:var(--ppw-blue);font-weight:700; }
-      .ppw-identity { min-width:0; }.ppw-title { font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }.ppw-facts { margin-top:2px;color:var(--ppw-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px; }
-      .ppw-tags { grid-column:1/-1;display:flex;justify-content:flex-start;gap:5px;flex-wrap:wrap;max-width:none;padding-top:2px; }
-      .ppw-details[data-placement="bottom"] .ppw-tags { grid-column:auto;justify-content:flex-end;flex-wrap:nowrap;overflow:hidden;padding-top:0; }
-      .ppw-tag { padding:3px 7px;border-radius:999px;background:var(--ppw-soft);color:var(--ppw-muted);font-size:11px;white-space:nowrap; }
-      .ppw-tag.extra { display:none; }.ppw-tags.expanded .ppw-tag.extra { display:inline-flex; }
-      .ppw-details .ppw-tags.expanded { flex-wrap:wrap;max-height:180px;overflow:auto; }
-      button.ppw-tag { cursor:pointer;border:1px solid var(--ppw-line);font:inherit; }
-      .ppw-shortcuts { flex:0 0 31px;display:flex;align-items:center;gap:13px;padding:0 420px 0 15px;background:var(--ppw-surface);border-top:1px solid var(--ppw-line);color:var(--ppw-muted);font-size:12px;white-space:nowrap;overflow:hidden; }
-      kbd { min-width:20px;padding:1px 4px;border:1px solid var(--ppw-line);border-radius:5px;background:var(--ppw-soft);color:var(--ppw-text);text-align:center;box-shadow:0 1px 0 var(--ppw-line); }
-      .ppw-toast { position:absolute;left:50%;bottom:112px;translate:-50% 0;padding:9px 13px;border-radius:9px;background:var(--ppw-surface);box-shadow:0 8px 28px rgb(0 0 0/.24);color:var(--ppw-text);z-index:5; }
-      .ppw-toast[hidden] { display:none; }
-      .ppw-batch-bar { position:absolute;left:50%;bottom:108px;translate:-50% 0;display:flex;align-items:center;gap:8px;padding:7px;border:1px solid var(--ppw-line);border-radius:11px;background:var(--ppw-surface);box-shadow:0 10px 32px rgb(0 0 0/.24);z-index:4; }
-      .ppw-batch-bar[hidden] { display:none; }
-      .focus .ppw-topbar, .focus .ppw-browser, .focus .ppw-resizer, .focus .ppw-details, .focus .ppw-shortcuts { display:none; }
-      .focus .ppw-body { grid-template-columns:1fr; }
-      .focus .ppw-view-head { background:var(--ppw-surface); }
-      @media (max-width:900px) {
-        .ppw-summary,.ppw-shortcuts > span:nth-child(n+3),.ppw-button .label { display:none; }
-        .ppw-body { grid-template-columns:116px 0 minmax(0,1fr); }
-        .ppw-resizer { display:none; }
-        .ppw-feed { padding:7px; }
-        .ppw-thumb { flex-basis:100%!important; }
-        .ppw-browser-head strong,.ppw-browser-head .ppw-count,.ppw-browser-head .density { display:none; }
-        .ppw-browser-head { justify-content:center; }
-        .ppw-stage { padding:18px 43px; }
-      }
-      @media (max-width:640px) {
-        .ppw-stage { padding:14px 42px; }
-        .ppw-shortcuts { padding-right:330px; }
-      }
-      @media (prefers-reduced-motion:reduce) { .ppw-spinner { animation:none; } * { scroll-behavior:auto!important;transition:none!important; } }
-    `;
-    shadow.appendChild(style);
-  }
+  const css = `
+    .ppw-shell{height:100%;background:var(--paper);pointer-events:auto;display:flex;flex-direction:column;overflow:hidden;isolation:isolate;font-variant-numeric:tabular-nums}
+    header,nav,footer,.row,summary{display:flex;align-items:center;gap:4px}
+    header{height:58px;padding:0 16px;flex:none;border-bottom:1px solid var(--line)}
+    header b{font-size:17px;letter-spacing:-.5px;display:flex;align-items:center;gap:9px}
+    .logo{width:30px;height:30px;border-radius:25%;background:#086bdc;fill:white;stroke:none}
+    header strong{margin:0 8px 0 14px;padding-left:16px;border-left:1px solid var(--line);font-size:14px}
+    #ppw-summary,#ppw-count,#ppw-facts,nav{color:var(--muted);font-size:12px}
+    #ppw-count{margin-right:auto}
+    .search{min-width:0;flex:0 1 316px;margin:0 auto;padding:0 12px}
+    .search label{height:35px;border-radius:11px;color:var(--muted);background:var(--soft);gap:8px;padding:0 10px}
+    .search label:focus-within{box-shadow:0 0 0 2px var(--blue)}
+    .search:focus-within kbd{display:none}
+    input{border:none;background:none;outline:0;min-width:0}
+    #ppw-search{flex:1;padding:0;outline:0;color:var(--ink)}
+    input::placeholder{color:var(--muted)}
+    kbd{background:var(--paper);border:1px solid var(--line);padding:1px 6px;border-radius:5px;font:12px system-ui;text-align:center}
+    #ppw-load-originals{color:var(--blue);background:var(--tint);margin-right:4px}
+    details{position:relative}
+    summary{cursor:pointer;border-radius:8px;list-style:none;justify-content:center}
+    summary:hover{background:var(--soft)}
+    header summary{font:bold 14px system-ui;width:32px;height:34px}
+    .pop,#ppw-batch-bar,.error{background:var(--paper);z-index:5;box-shadow:var(--shadow);border-radius:14px;border:1px solid var(--line);padding:12px;animation:enter .17s ease-out}
+    .pop{position:absolute}
+    header .pop{top:39px;right:0;display:grid;grid-template-columns:auto max-content;align-items:center;gap:9px 16px;padding:16px}
+    .ppw-body{flex:1;min-height:0;display:grid;grid-template-columns:min(var(--ppw-left-width),50vw) 5px minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+    aside,main{display:flex;flex-direction:column;min-width:0;min-height:0;container-type:inline-size}
+    .head{flex:none;height:64px;padding:0 12px}
+    select{font-weight:650;font-size:14px;padding-left:4px;max-width:calc(100% - 124px)}
+    .ppw-feed{contain:layout paint;--cols:2;flex:1;min-height:0;display:flex;flex-wrap:wrap;align-items:flex-start;align-content:flex-start;overflow:auto;overscroll-behavior:contain;gap:9px;padding:5px 12px 14px}
+    [data-density=compact] .ppw-feed{--cols:3}
+    [data-density=filmstrip] .ppw-feed{--cols:1}
+    #ppw-empty{width:100%;color:var(--muted);padding:24px 0;text-align:center}
+    .ppw-thumb{position:relative;isolation:isolate;display:block;flex:0 0 calc((100% + 9px) / var(--cols) - 9px);height:auto;aspect-ratio:1;overflow:hidden;border-radius:10px;background:var(--soft);padding:0;color:white;font-size:12px;text-align:left}
+    .ppw-thumb img{display:block;width:100%;height:100%;position:absolute;inset:0;object-fit:cover;transition:scale .27s ease-out}
+    .ppw-thumb:hover img{scale:1.055}
+    .ppw-thumb.selected,.ppw-thumb.batch-selected{outline:2px solid var(--blue);outline-offset:2px}
+    .batch .selected:not(.batch-selected){outline:none}
+    .ppw-thumb:focus-visible{box-shadow:0 0 0 4px var(--ink)}
+    .ppw-thumb-label{position:absolute;bottom:0;left:0;width:100%;padding:23px 9px 8px;background:linear-gradient(transparent,#030d20cb);opacity:0;transition:opacity .16s}
+    .ppw-thumb:is(:hover,:focus-visible,.selected) .ppw-thumb-label{opacity:1}
+    .ppw-unread,.ppw-badge,.ppw-check{position:absolute;top:7px;border-radius:6px}
+    .ppw-unread{left:7px;width:10px;height:10px;background:#167dfd;border:2px solid white;box-shadow:0 1px 4px #0004}
+    .ppw-badge{right:7px;background:#101a29bf;padding:1px 5px}
+    .ppw-check,.batch .ppw-unread{display:none}
+    .batch .ppw-check{display:grid;place-items:center;left:7px;background:#15233540;color:transparent;border:2px solid white;width:20px;height:20px}
+    .batch-selected .ppw-check{background:#086bdc;color:white;animation:pop .25s}
+    .ppw-cache-progress{overflow:hidden;position:absolute;bottom:0;left:0;right:0;height:4px;background:#64748ba6}
+    .ppw-cache-progress i{display:block;width:var(--progress);height:100%;background:#34aaff}
+    [data-state=cached] i{background:#28d99b}
+    [data-state=failed] i{width:100%;background:#ff5371}
+    [data-state=released]{display:none}
+    nav,footer{justify-content:center;min-height:52px;border-top:1px solid var(--line);padding:0 12px;flex:none}
+    nav label{display:flex;align-items:center;gap:6px}
+    #ppw-feed-page{text-align:center;width:45px;height:29px;border-radius:7px;background:var(--soft)}
+    #ppw-resizer{cursor:col-resize;touch-action:none;background:linear-gradient(to right,transparent 2px,var(--line) 2px 3px,transparent 3px);border-radius:3px}
+    #ppw-resizer:hover,#ppw-resizer.dragging{background:var(--blue)}
+    .identity{flex:1;min-width:0;margin-left:6px}
+    .identity div,.ppw-thumb-label,#ppw-tags summary{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+    #ppw-current-title{font-size:16px;font-weight:660;line-height:1.65}
+    #ppw-bookmark.active{background:none;color:var(--red)}
+    #ppw-bookmark.active svg{fill:currentColor;animation:pop .29s}
+    #ppw-bookmark[aria-busy=true] svg{animation:pop .7s infinite}
+    @keyframes pop{50%{scale:1.26}}
+    #ppw-download-all{background:var(--soft)}
+    #ppw-download-current{padding:0 14px}
+    .ppw-stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;background:var(--stage);overflow:hidden;user-select:none;touch-action:none;isolation:isolate}
+    .ppw-stage img{max-width:calc(100% - 104px);max-height:calc(100% - 36px);width:auto;height:auto;box-shadow:0 4px 17px #121c3326;border-radius:3px}
+    #ppw-image{-webkit-user-drag:element;cursor:grab;animation:reveal .18s ease-out}
+    #ppw-image.continuous{animation:none}
+    #ppw-image.smooth{transition:transform .18s cubic-bezier(.2,.7,.2,1)}
+    @keyframes reveal{from{opacity:.32;scale:.992;translate:var(--shift,0) 0}}
+    #ppw-poster{position:absolute;object-fit:contain;opacity:.75;box-shadow:none;animation:enter .14s ease-out}
+    #ppw-poster.ready{box-shadow:0 4px 17px #121c3326;opacity:1}
+    .ppw-stage[data-panning=true],.ppw-stage[data-panning=true] #ppw-image{cursor:grabbing}
+    .ppw-work-nav{position:absolute;background:var(--paper);width:36px;height:36px;border-radius:50%;box-shadow:0 2px 8px #16223618}
+    .ppw-work-nav:hover{color:var(--blue);background:var(--paper)}
+    .ppw-work-nav:disabled{opacity:.48}
+    #ppw-work-prev{left:9px}
+    #ppw-work-next{right:9px}
+    #ppw-loading,[data-indeterminate=true] i{width:40%;background:var(--blue);animation:loading 1.1s infinite ease-in-out}
+    #ppw-loading{position:absolute;top:0;left:0;height:3px;animation-delay:.1s;animation-fill-mode:backwards}
+    @keyframes loading{from{translate:-100% 0}to{translate:250% 0}}
+    .error,#ppw-batch-bar,#ppw-toast{position:absolute;bottom:16px;gap:10px;max-width:96%;justify-content:center;flex-wrap:wrap}
+    .error{bottom:auto;z-index:1}
+    #ppw-batch-bar{padding:8px 12px 8px 18px}
+    #ppw-toast{z-index:6;padding:9px 16px;background:#172037ed;color:white;border-radius:11px;animation:enter .2s ease-out;pointer-events:none}
+    footer{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:6px}
+    #ppw-tags{min-width:0;width:fit-content;max-width:100%;color:var(--blue)}
+    #ppw-tags summary{display:block;padding:6px 8px;background:var(--tint);font-size:12px}
+    #ppw-tags .pop{bottom:42px;width:min(390px,80cqw);max-height:40vh;overflow:auto;line-height:2;overflow-wrap:anywhere;white-space:pre-wrap}
+    #ppw-page-nav{grid-column:2;gap:4px;font-weight:600}
+    #ppw-index{width:3.1em;text-align:center;background:var(--soft);height:28px;border-radius:7px;padding:1px}
+    .zoom{grid-column:3;justify-self:end;gap:0}
+    #ppw-zoom-reset{width:58px}
+    .focus header,.focus aside,.focus #ppw-resizer{display:none}
+    .focus .ppw-body{grid-template-columns:minmax(0,1fr)}
+    .focus{--ink:#f3f7ff;--muted:#b2bed0;--tint:#18385a;--blue:#75baff;--line:#242a35;--soft:#272f3e;--paper:#141a24}
+    .focus .ppw-stage{background:#0c1017}
+    .focus main .head{min-height:48px}
+    .focus footer{min-height:42px}
+    .focus .ppw-stage img{max-height:100%;max-width:100%}
+    @container (max-width:750px){.head .label{display:none}#ppw-download-current{padding:0 10px}}
+    @container (max-width:540px){footer{display:flex;justify-content:space-between;padding:0 5px}#ppw-tags{max-width:24%}#ppw-page-nav{gap:0}#ppw-tags summary{padding:6px}.ppw-stage img{max-width:calc(100% - 70px)}.ppw-work-nav{width:28px;height:32px;padding:0}#ppw-work-prev{left:3px}#ppw-work-next{right:3px}}
+    @container (max-width:415px){main .head{height:auto;flex-wrap:wrap;justify-content:center;padding:7px 6px;gap:2px}.identity{flex:0 0 100%;max-width:100%;margin:0;padding:0 5px}#ppw-current-title{font-size:14px}#ppw-tags{max-width:19%}#ppw-tags summary{font-size:0}#ppw-tags summary:before{content:"#";font-size:14px}footer{gap:1px}footer button{padding:0 3px}#ppw-index{width:2.35em}#ppw-zoom-reset{width:40px;font-size:12px}.ppw-stage img{max-width:100%}.ppw-work-nav{opacity:.88}}
+    @media(max-width:990px){#ppw-summary,header strong{display:none}}
+    @media(max-width:760px){header b{font-size:0;gap:0}header{padding:0 6px;gap:0;height:48px}header button{padding:0 7px}#ppw-load-originals .label,.search kbd{display:none}.search{padding:0 6px}}
+    @media(max-width:640px){
+      .ppw-body{grid-template-columns:76px minmax(0,1fr)}
+      #ppw-resizer,#ppw-density,#ppw-count,nav span,.ppw-thumb-label{display:none}
+      aside .head{height:auto;justify-content:center;flex-wrap:wrap;gap:0;padding:4px 0}
+      select{max-width:72px;font-size:11px;padding:0}
+      .ppw-shell aside .ppw-feed{--cols:1;padding:5px 7px}
+      nav{padding:0;gap:0;flex-wrap:wrap}
+      nav button{padding:0 5px}
+      nav label{order:-1;flex:0 0 100%;justify-content:center}
+      .search svg{display:none}.search label{padding:0 6px}
+    }
+  `;
 
   function createMarkup() {
     shell = document.createElement('section');
     shell.className = 'ppw-shell';
     shell.setAttribute('aria-label', 'PixivPlus Workbench');
     shell.innerHTML = `
-      <header class="ppw-topbar">
-        <div class="ppw-brand"><span class="ppw-logo">✦</span><span>PixivPlus</span></div>
-        <span class="ppw-route-title" id="ppw-route-title"></span>
-        <span class="ppw-summary" id="ppw-summary"></span>
-        <span class="ppw-spacer"></span>
-        <button class="ppw-button" id="ppw-load-originals" type="button"><span>◉</span><span class="label"></span></button>
-        <select class="ppw-select" id="ppw-filter" aria-label="Filter artworks">
-          <option value="all"></option><option value="unread"></option>
-        </select>
-        <button class="ppw-icon-button" id="ppw-folder" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/><path d="M3 10h18"/></svg></button>
-        <button class="ppw-icon-button" id="ppw-settings" type="button">⚙</button>
-        <button class="ppw-icon-button" id="ppw-downloads" type="button" aria-label="Downloads" title="Downloads">⇩</button>
+      <header>
+        <b><svg class="logo" aria-hidden="true" viewBox="0 0 128 128"><path fill-rule="evenodd" d="M29 108V55a37 37 0 1 1 18 31.7V108zM66 33a22 22 0 0 0 22 22 22 22 0 0 0-22 22 22 22 0 0 0-22-22 22 22 0 0 0 22-22"/></svg>PixivPlus</b>
+        <strong>Following feed</strong><span id="ppw-summary"></span>
+        <div class="search"><label class="row" data-i="search"><input type="search" id="ppw-search" aria-label="Search loaded titles, artists or IDs"><kbd>/</kbd></label></div>
+        <button id="ppw-load-originals" data-i="layers"><span class="label">Load originals</span></button>
+        <button id="ppw-folder" data-i="folder" aria-label="Choose download folder"></button>
+        <button id="ppw-downloads" data-i="downloads" aria-label="Downloads"></button>
+        <button id="ppw-settings" data-i="settings" aria-label="Settings"></button>
+        <details id="ppw-help"><summary aria-label="Shortcuts">?</summary>
+          <div class="pop">
+            <kbd>J / K</kbd><span>Change artwork</span><kbd>← / →</kbd><span>Change page</span>
+            <kbd>Space</kbd><span>Focus mode</span><kbd>/</kbd><span>Search</span>
+            <kbd>B</kbd><span>Bookmark</span><kbd>D</kbd><span>Download original</span>
+            <kbd>Shift + D</kbd><span>Download all pages</span><kbd>Enter</kbd><span>Artwork page</span>
+          </div>
+        </details>
       </header>
       <div class="ppw-body">
-        <aside class="ppw-browser" aria-label="Artwork thumbnails">
-          <div class="ppw-browser-head">
-            <strong id="ppw-feed-title"></strong><span class="ppw-count" id="ppw-count">0</span>
-            <button class="ppw-icon-button density" id="ppw-density" type="button" aria-label="Change thumbnail density">▦</button>
-            <button class="ppw-icon-button" id="ppw-batch-toggle" type="button" aria-label="Select multiple artworks">☑</button>
+        <aside aria-label="Artwork thumbnails">
+          <div class="head row">
+            <select id="ppw-filter" aria-label="Filter artworks"><option value="all">All</option><option value="unread">Unread</option></select>
+            <span id="ppw-count"></span>
+            <button id="ppw-density" data-i="grid" aria-label="Change thumbnail density"></button>
+            <button id="ppw-batch-toggle" data-i="batch" aria-label="Select multiple artworks"></button>
           </div>
-          <div class="ppw-feed" id="ppw-feed"><div class="ppw-empty" id="ppw-empty"></div></div>
-          <nav class="ppw-feed-pager" aria-label="Feed pagination">
-            <button class="ppw-icon-button" id="ppw-feed-prev" type="button">‹</button>
-            <label class="ppw-feed-page-label"><span id="ppw-feed-page-prefix"></span><input class="ppw-feed-page-input" id="ppw-feed-page" type="text" inputmode="numeric" pattern="[0-9]*"><span id="ppw-feed-page-suffix"></span></label>
-            <button class="ppw-icon-button" id="ppw-feed-next" type="button">›</button>
+          <div class="ppw-feed" id="ppw-feed"><div id="ppw-empty">No matches</div></div>
+          <nav aria-label="Feed pagination">
+            <button id="ppw-feed-prev" data-i="prev" aria-label="Previous feed page"></button>
+            <label><span>Page</span><input id="ppw-feed-page" aria-label="Feed page" inputmode="numeric" pattern="[0-9]*"></label>
+            <button id="ppw-feed-next" data-i="next" aria-label="Next feed page"></button>
           </nav>
         </aside>
-        <div class="ppw-resizer" id="ppw-resizer" role="separator" aria-label="Resize thumbnail browser"></div>
-        <main class="ppw-viewer">
-          <div class="ppw-view-head">
-            <div class="ppw-current-title" id="ppw-current-title"></div>
-            <button class="ppw-button" id="ppw-bookmark" type="button"><span>♡</span><span class="label"></span></button>
-            <button class="ppw-button" id="ppw-open" type="button"><span>↗</span><span class="label"></span></button>
-            <button class="ppw-button" id="ppw-download-all" type="button" hidden><span>⇊</span><span class="label"></span></button>
-            <button class="ppw-button primary" id="ppw-download-current" type="button"><span>↓</span><span class="label"></span></button>
+        <div id="ppw-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-valuemin="240" aria-valuemax="520" aria-label="Resize thumbnail browser"></div>
+        <main>
+          <div class="head row">
+            <div class="identity"><div id="ppw-current-title"></div><div id="ppw-facts"></div></div>
+            <button id="ppw-focus" data-i="focus" aria-label="Focus mode" aria-pressed="false"></button>
+            <button id="ppw-open" data-i="external" aria-label="Artwork page"></button>
+            <button id="ppw-bookmark" data-i="heart"><span class="label">Bookmark</span></button>
+            <button id="ppw-download-all" data-i="pages" hidden><span class="label">Choose pages</span></button>
+            <button class="primary" id="ppw-download-current" data-i="save"><span class="label">Download original</span></button>
           </div>
           <div class="ppw-stage" id="ppw-stage">
-            <div class="ppw-loading" id="ppw-loading"><div class="ppw-spinner" aria-label="Loading"></div></div>
-            <div class="ppw-error" id="ppw-error" hidden></div>
+            <img id="ppw-poster" alt="" draggable="false" hidden>
             <img class="ppw-image" id="ppw-image" alt="" draggable="true" hidden>
-            <button class="ppw-work-nav ppw-work-prev" id="ppw-work-prev" type="button" aria-label="Previous artwork">‹</button>
-            <button class="ppw-work-nav ppw-work-next" id="ppw-work-next" type="button" aria-label="Next artwork">›</button>
-            <div class="ppw-page-nav" id="ppw-page-nav" hidden>
-              <button class="ppw-icon-button" id="ppw-page-prev" type="button" aria-label="Previous page">‹</button>
-              <span class="ppw-page-label" id="ppw-page-label"></span>
-              <button class="ppw-icon-button" id="ppw-page-next" type="button" aria-label="Next page">›</button>
+            <div id="ppw-loading" role="progressbar" aria-label="Loading"></div>
+            <button class="ppw-work-nav" id="ppw-work-prev" data-i="prev" aria-label="Previous artwork"></button>
+            <button class="ppw-work-nav" id="ppw-work-next" data-i="next" aria-label="Next artwork"></button>
+            <div class="row error" id="ppw-error" role="alert" hidden><span></span><button id="ppw-retry" data-i="retry" class="primary">Retry</button></div>
+            <div class="row" id="ppw-batch-bar" hidden>
+              <strong id="ppw-batch-count"></strong><button class="primary" id="ppw-batch-download" data-i="save">Download selected</button>
+              <button id="ppw-batch-cancel">Cancel</button>
             </div>
-            <div class="ppw-zoom">
-              <button class="ppw-icon-button" id="ppw-zoom-out" type="button" aria-label="Zoom out">−</button>
-              <button class="ppw-icon-button" id="ppw-zoom-reset" type="button" aria-label="Reset zoom">⌗</button>
-              <button class="ppw-icon-button" id="ppw-zoom-in" type="button" aria-label="Zoom in">＋</button>
-            </div>
-            <section class="ppw-details" id="ppw-details" aria-label="Artwork details">
-              <div class="ppw-avatar" id="ppw-avatar">P</div>
-              <div class="ppw-identity"><div class="ppw-title" id="ppw-title"></div><div class="ppw-facts" id="ppw-facts"></div></div>
-              <div class="ppw-tags" id="ppw-tags"></div>
-            </section>
-            <div class="ppw-batch-bar" id="ppw-batch-bar" hidden>
-              <strong id="ppw-batch-count"></strong>
-              <button class="ppw-button primary" id="ppw-batch-download" type="button"></button>
-              <button class="ppw-button" id="ppw-batch-cancel" type="button"></button>
-            </div>
-            <div class="ppw-toast" id="ppw-toast" role="status" aria-live="polite" hidden></div>
+            <div id="ppw-toast" role="status" hidden></div>
           </div>
-          <footer class="ppw-shortcuts"><span><kbd>J</kbd>/<kbd>K</kbd> <span id="ppw-shortcut-work"></span></span><span><kbd>←</kbd>/<kbd>→</kbd> <span id="ppw-shortcut-page"></span></span><span><kbd>D</kbd> <span id="ppw-shortcut-download"></span></span><span><kbd>B</kbd> <span id="ppw-shortcut-bookmark"></span></span><span><kbd>Space</kbd> <span id="ppw-shortcut-focus"></span></span></footer>
+          <footer>
+            <details id="ppw-tags" hidden><summary></summary><div class="pop"></div></details>
+            <div class="row" id="ppw-page-nav" hidden>
+              <button id="ppw-page-prev" data-i="prev" aria-label="Previous page"></button>
+              <input id="ppw-index" aria-label="Jump to page" inputmode="numeric" maxlength="5"><span id="ppw-page-label"></span>
+              <button id="ppw-page-next" data-i="next" aria-label="Next page"></button>
+            </div>
+            <div class="row zoom">
+              <button id="ppw-zoom-out" data-i="minus" disabled aria-label="Zoom out"></button>
+              <button id="ppw-zoom-reset" aria-label="Reset zoom">100%</button>
+              <button id="ppw-zoom-in" data-i="plus" aria-label="Zoom in"></button>
+            </div>
+          </footer>
         </main>
       </div>
     `;
     shadow.appendChild(shell);
-
-    feed = shadow.getElementById('ppw-feed');
-    emptyState = shadow.getElementById('ppw-empty');
-    previewImage = shadow.getElementById('ppw-image');
-    loading = shadow.getElementById('ppw-loading');
-    error = shadow.getElementById('ppw-error');
-    title = shadow.getElementById('ppw-title');
-    artist = shadow.getElementById('ppw-avatar');
-    facts = shadow.getElementById('ppw-facts');
-    tags = shadow.getElementById('ppw-tags');
-    details = shadow.getElementById('ppw-details');
-    pageLabel = shadow.getElementById('ppw-page-label');
-    feedPageInput = shadow.getElementById('ppw-feed-page');
-    feedPrevButton = shadow.getElementById('ppw-feed-prev');
-    feedNextButton = shadow.getElementById('ppw-feed-next');
-    downloadCurrentButton = shadow.getElementById('ppw-download-current');
-    downloadAllButton = shadow.getElementById('ppw-download-all');
-    bookmarkButton = shadow.getElementById('ppw-bookmark');
-    loadOriginalsButton = shadow.getElementById('ppw-load-originals');
-    batchBar = shadow.getElementById('ppw-batch-bar');
-    batchCount = shadow.getElementById('ppw-batch-count');
-    localizeUI();
-  }
-
-  function localizeUI() {
-    shadow.getElementById('ppw-route-title').textContent = t('workbenchTitle', 'Following feed');
-    shadow.getElementById('ppw-feed-title').textContent = t('workbenchUnreadFirst', 'Artwork feed');
-    const settingsButton = shadow.getElementById('ppw-settings');
-    settingsButton.title = chrome.i18n.getUILanguage().startsWith('zh') ? '工作台设置' : 'Workbench settings';
-    settingsButton.setAttribute('aria-label', settingsButton.title);
-    settingsButton.addEventListener('click', () => chrome.runtime.sendMessage({ type: 'openSettings' }));
-    const folderButton = shadow.getElementById('ppw-folder');
-    folderButton.title = chrome.i18n.getUILanguage().startsWith('zh') ? '选择下载目录' : 'Choose download folder';
-    folderButton.setAttribute('aria-label', folderButton.title);
-    folderButton.addEventListener('click', () => window.PixivPlusDownload?.chooseDirectory());
-    loadOriginalsButton.querySelector('.label').textContent = t('workbenchLoadOriginals', 'Load page originals');
-    loadOriginalsButton.title = t('preloadOriginalsSettingHint', 'Preload the first original image of every artwork in the current feed page.');
-    shadow.getElementById('ppw-filter').options[0].textContent = t('workbenchFilterAll', 'All artworks');
-    shadow.getElementById('ppw-filter').options[1].textContent = t('workbenchFilterUnread', 'Unread');
-    bookmarkButton.querySelector('.label').textContent = t('workbenchBookmark', 'Bookmark');
-    shadow.getElementById('ppw-open').querySelector('.label').textContent = t('workbenchOpen', 'Artwork page');
-    downloadAllButton.querySelector('.label').textContent = t('workbenchDownloadWork', 'Download artwork…');
-    downloadCurrentButton.querySelector('.label').textContent = t('workbenchDownloadCurrent', 'Download original');
-    shadow.getElementById('ppw-batch-download').textContent = t('workbenchDownloadSelected', 'Download selected');
-    shadow.getElementById('ppw-batch-cancel').textContent = t('workbenchCancelSelection', 'Cancel');
-    emptyState.textContent = t('workbenchLoadingFeed', 'Waiting for artworks from the Pixiv feed…');
-    shadow.getElementById('ppw-feed-page-prefix').textContent = t('workbenchFeedPage', 'Page');
-    shadow.getElementById('ppw-feed-page-suffix').textContent = t('workbenchFeedPageSuffix', '');
-    feedPrevButton.setAttribute('aria-label', t('workbenchPreviousFeedPage', 'Previous feed page'));
-    feedNextButton.setAttribute('aria-label', t('workbenchNextFeedPage', 'Next feed page'));
-    shadow.getElementById('ppw-shortcut-work').textContent = t('workbenchShortcutWork', 'artwork');
-    shadow.getElementById('ppw-shortcut-page').textContent = t('workbenchShortcutPage', 'page');
-    shadow.getElementById('ppw-shortcut-download').textContent = t('workbenchShortcutDownload', 'download');
-    shadow.getElementById('ppw-shortcut-bookmark').textContent = t('workbenchShortcutBookmark', 'bookmark');
-    shadow.getElementById('ppw-shortcut-focus').textContent = t('workbenchShortcutFocus', 'focus');
-    previewImage.title = t('workbenchImageDragHint', 'Drag the image to another window. When zoomed in, Shift-drag the image or drag the background to pan.');
-    shadow.getElementById('ppw-zoom-reset').title = previewImage.title;
+    ui.style(shadow, css);
+    ui.localize(shell);
+    for (const button of shell.querySelectorAll('button,summary')) {
+      const label = button.getAttribute('aria-label') || button.textContent;
+      if (label) {
+        button.title = label;
+        button.setAttribute('aria-label', label);
+      }
+    }
+    feed = $('feed');
+    emptyState = $('empty');
+    previewImage = $('image');
+    poster = $('poster');
+    loading = $('loading');
+    error = $('error');
+    title = $('current-title');
+    facts = $('facts');
+    tags = $('tags');
+    pageLabel = $('page-label');
+    feedPageInput = $('feed-page');
+    feedPrevButton = $('feed-prev');
+    feedNextButton = $('feed-next');
+    downloadCurrentButton = $('download-current');
+    downloadAllButton = $('download-all');
+    bookmarkButton = $('bookmark');
+    loadOriginalsButton = $('load-originals');
+    batchBar = $('batch-bar');
+    batchCount = $('batch-count');
+    search = $('search');
+    search.placeholder = ui.t('Search');
+    search.title = search.getAttribute('aria-label');
+    updatePreloadButton(0, 0, 'idle');
+    previewImage.title = t('拖出图片可保存或分享。放大后按住 Shift 拖动可平移，双击还原。','Drag out to share. Shift-drag to pan when zoomed. Double-click to reset.');
+    poster.onerror = () => { poster.hidden = true; };
   }
 
   function bindEvents() {
-    window.PixivPlusUI?.localize(shadow);
-    shadow.getElementById('ppw-downloads').addEventListener('click', () => window.PixivPlusDownloadPanel.openQueue());
-    loadOriginalsButton.addEventListener('click', () => preloadCurrentPageOriginals(true));
-    shadow.getElementById('ppw-work-prev').addEventListener('click', () => moveWork(-1));
-    shadow.getElementById('ppw-work-next').addEventListener('click', () => moveWork(1));
-    feedPrevButton.addEventListener('click', () => navigateFeedPage(currentFeedPage() - 1));
-    feedNextButton.addEventListener('click', () => navigateFeedPage(currentFeedPage() + 1));
-    feedPageInput.addEventListener('change', navigateToEnteredFeedPage);
-    feedPageInput.addEventListener('keydown', event => {
+    $('settings').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'openSettings' }));
+    $('focus').addEventListener('click', toggleFocus);
+    $('folder').addEventListener('click', () => downloadAction('chooseDirectory'));
+    $('retry').addEventListener('click', () => currentInfo ? showPage(currentPage) : selectWork(currentWorkId, false));
+    const filterEdited = event => {
+      if (!event.isComposing) { feed.scrollTop = 0; applyFilter(); }
+    };
+    search.addEventListener('input', filterEdited);
+    search.addEventListener('compositionend', filterEdited);
+    search.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'Escape' && !search.value) search.blur();
       if (event.key === 'Enter') {
-        event.preventDefault();
-        navigateToEnteredFeedPage();
+        const first = feed.querySelector('.ppw-thumb:not([hidden])');
+        if (first) { first.click(); first.focus(); }
       }
     });
-    shadow.getElementById('ppw-page-prev').addEventListener('click', () => showPage(currentPage - 1));
-    shadow.getElementById('ppw-page-next').addEventListener('click', () => showPage(currentPage + 1));
-    shadow.getElementById('ppw-open').addEventListener('click', openCurrentWork);
+    feed.addEventListener('click', event => {
+      const button = event.target.closest('.ppw-thumb');
+      if (button) onThumbnailClick(event, button.dataset.workId);
+    });
+    shell.addEventListener('click', event => {
+      for (const pop of [$('help'), tags]) if (pop.open && !pop.contains(event.target)) pop.open = false;
+    });
+    previewImage.addEventListener('dblclick', event => setZoom(zoom === 1 ? 2 : 1, event, true));
+    $('downloads').addEventListener('click', () => downloadAction('openQueue'));
+    loadOriginalsButton.addEventListener('click', () => preloadRun ? pauseOriginals() : preloadCurrentPageOriginals(true));
+    $('work-prev').addEventListener('click', () => moveWork(-1));
+    $('work-next').addEventListener('click', () => moveWork(1));
+    feedPrevButton.addEventListener('click', () => navigateFeedPage(currentFeedPage() - 1));
+    feedNextButton.addEventListener('click', () => navigateFeedPage(currentFeedPage() + 1));
+    bindPageInput($('index'), () => currentPage+1, page => showPage(page-1));
+    bindPageInput(feedPageInput, currentFeedPage, navigateFeedPage);
+    $('page-prev').addEventListener('click', () => showPage(currentPage - 1));
+    $('page-next').addEventListener('click', () => showPage(currentPage + 1));
+    $('open').addEventListener('click', openCurrentWork);
     bookmarkButton.addEventListener('click', bookmarkCurrentWork);
     downloadCurrentButton.addEventListener('click', downloadCurrentPage);
-    downloadAllButton.addEventListener('click', () => currentInfo && window.PixivPlusDownload.downloadWork(currentInfo.id));
-    shadow.getElementById('ppw-density').addEventListener('click', cycleDensity);
-    shadow.getElementById('ppw-batch-toggle').addEventListener('click', toggleBatchMode);
-    shadow.getElementById('ppw-batch-cancel').addEventListener('click', () => setBatchMode(false));
-    shadow.getElementById('ppw-batch-download').addEventListener('click', downloadBatch);
-    shadow.getElementById('ppw-filter').addEventListener('change', applyFilter);
-    shadow.getElementById('ppw-zoom-in').addEventListener('click', () => setZoom(zoom * 1.25));
-    shadow.getElementById('ppw-zoom-out').addEventListener('click', () => setZoom(zoom / 1.25));
-    shadow.getElementById('ppw-zoom-reset').addEventListener('click', resetZoom);
-    shadow.getElementById('ppw-stage').addEventListener('wheel', onWheel, { passive: false });
-    shadow.getElementById('ppw-stage').addEventListener('pointerdown', onPointerDown);
-    shadow.getElementById('ppw-stage').addEventListener('pointermove', onPointerMove);
-    shadow.getElementById('ppw-stage').addEventListener('pointerup', onPointerUp);
-    shadow.getElementById('ppw-stage').addEventListener('pointercancel', onPointerUp);
-    shadow.getElementById('ppw-stage').addEventListener('lostpointercapture', onPointerUp);
+    downloadAllButton.addEventListener('click', () => currentInfo && downloadAction('downloadWork', currentInfo.id, currentInfo));
+    $('density').addEventListener('click', cycleDensity);
+    $('batch-toggle').addEventListener('click', toggleBatchMode);
+    $('batch-cancel').addEventListener('click', () => setBatchMode(false));
+    $('batch-download').addEventListener('click', downloadBatch);
+    $('filter').addEventListener('change', applyFilter);
+    $('zoom-in').addEventListener('click', () => setZoom(zoom * 1.25, null, true));
+    $('zoom-out').addEventListener('click', () => setZoom(zoom / 1.25, null, true));
+    $('zoom-reset').addEventListener('click', () => setZoom(1, null, true));
+    $('stage').addEventListener('wheel', onWheel, { passive: false });
+    $('stage').addEventListener('pointerdown', onPointerDown);
+    $('stage').addEventListener('pointermove', onPointerMove);
+    $('stage').addEventListener('pointerup', onPointerUp);
+    $('stage').addEventListener('pointercancel', onPointerUp);
+    $('stage').addEventListener('lostpointercapture', onPointerUp);
     previewImage.addEventListener('dragstart', onImageDragStart);
     previewImage.addEventListener('dragend', onImageDragEnd);
-    details.addEventListener('mouseenter', scheduleInfoIslandPosition);
-    details.addEventListener('mouseleave', scheduleInfoIslandPosition);
-    window.addEventListener('resize', scheduleInfoIslandPosition, { passive: true });
-    if ('ResizeObserver' in window) {
-      const infoObserver = new ResizeObserver(scheduleInfoIslandPosition);
-      infoObserver.observe(shadow.getElementById('ppw-stage'));
-      infoObserver.observe(previewImage);
-    }
+    new ResizeObserver(([{ contentRect }]) => {
+      imageWidth = contentRect.width;
+      imageHeight = contentRect.height;
+      if (zoom > 1 && imageWidth) applyTransform();
+    }).observe(previewImage);
+    // Keep every keyboard target and its square footprint. Only near-view
+    // buttons need live images, labels and status nodes on a long page.
+    thumbObserver = new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (!target.isConnected) continue;
+        if (isIntersecting) mountThumbnail(target, store.get(target.dataset.workId));
+        else if (target.firstChild) target.replaceChildren();
+      }
+    }, { root: feed, rootMargin: '480px 0px' });
     feed.addEventListener('scroll', onFeedScroll, { passive: true });
     bindResizer();
     document.addEventListener('keydown', onKeyDown, true);
@@ -526,6 +585,7 @@
 
   function showWorkbench() {
     if (!isWorkbenchRoute() || pageSuspended) return;
+    if (!store.size) { scheduleScan(); return; }
     ensureUI();
     const returning = !workspaceVisible;
     workspaceVisible = true;
@@ -534,14 +594,13 @@
     window.PixivPlusDownloadPanel?.setWorkbenchActive(true);
     if (currentWorkId && !currentInfo && selectionController?.signal.aborted) selectWork(currentWorkId, false);
     else if (returning && currentInfo) showPage(currentPage);
-    scheduleInfoIslandPosition();
     syncFeedPagination();
-    scheduleScan();
+    scheduleAutoOriginalPreload();
   }
 
   function currentFeedPage() {
     const value = Number(new URL(location.href).searchParams.get('p'));
-    return Number.isInteger(value) && value > 0 ? value : 1;
+    return Number.isSafeInteger(value) && value > 0 ? value : 1;
   }
 
   function syncFeedPagination() {
@@ -552,13 +611,23 @@
     feedNextButton.disabled = store.size === 0;
   }
 
-  function navigateToEnteredFeedPage() {
-    const page = Math.max(1, Math.floor(Number(feedPageInput.value) || currentFeedPage()));
-    navigateFeedPage(page);
+  function bindPageInput(input, current, navigate) {
+    input.onfocus = () => input.select();
+    input.onkeydown = event => {
+      if (event.isComposing) return;
+      if (event.key === 'Escape') input.value = String(current());
+      if (event.key === 'Escape' || event.key === 'Enter') input.blur();
+    };
+    input.onchange = () => {
+      const text = input.value.trim().normalize('NFKC');
+      const page = /^\d+$/.test(text) ? Number(text) : 0;
+      input.value = String(current());
+      if (Number.isSafeInteger(page) && page > 0 && page !== current()) navigate(page);
+    };
   }
 
   function navigateFeedPage(page) {
-    const nextPage = Math.max(1, Math.floor(Number(page) || 1));
+    const nextPage = Number.isSafeInteger(page) && page > 0 ? page : currentFeedPage();
     if (nextPage === currentFeedPage()) {
       feedPageInput.value = String(nextPage);
       return;
@@ -572,10 +641,15 @@
   function deactivate() {
     if (!workspaceVisible) return;
     workspaceVisible = false;
+    releaseDragExport();
     window.PixivPlusUI?.closeDialog?.();
     window.PixivPlusUI?.setWorkbenchActive(false);
     selectionController?.abort();
-    previewController?.abort();
+    cancelPreview();
+    if (previewImage) {
+      previewImage.onload = previewImage.onerror = null;
+      previewImage.removeAttribute('src');
+    }
     previewBlob = null;
     if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
     stopBackgroundLoading();
@@ -584,79 +658,146 @@
     window.PixivPlusDownloadPanel?.setWorkbenchActive(false);
   }
 
-  function scheduleScan() {
+  const linkSelector = 'a[href*="/artworks/"]';
+  const dirtyLinks = new Set();
+  let fullScan = false;
+
+  function collectLink(element) {
+    const link = element.closest(linkSelector);
+    if (link) { dirtyLinks.add(link); return; }
+    // In some cards the image and title anchor are siblings.
+    if (element.tagName === 'IMG' || element.tagName === 'PICTURE') {
+      const sibling = element.closest('li,article,figure')?.querySelector(linkSelector);
+      if (sibling) dirtyLinks.add(sibling);
+    }
+  }
+
+  function observeChanges(mutations) {
+    if (pageSuspended || fullScan) return;
+    for (const change of mutations) {
+      if (change.type === 'attributes') {
+        const node = change.target;
+        if (node.tagName === 'A' || node.tagName === 'IMG') collectLink(node);
+        continue;
+      }
+      for (const node of change.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches(linkSelector)) dirtyLinks.add(node);
+        else {
+          const links = node.querySelectorAll(linkSelector);
+          if (links.length) for (const link of links) dirtyLinks.add(link);
+          else if (node.tagName === 'IMG' || node.querySelector('img')) collectLink(node);
+        }
+      }
+    }
+    if (dirtyLinks.size) scheduleScan(false);
+  }
+
+  function scheduleScan(all = true) {
+    if (all) fullScan = true;
     if (scanQueued) return;
     scanQueued = true;
     requestAnimationFrame(() => {
       scanQueued = false;
-      scanDocument();
+      const all = fullScan;
+      fullScan = false;
+      scanDocument(all ? undefined : dirtyLinks);
+      dirtyLinks.clear();
     });
   }
 
-  function scanDocument() {
-    if (!isWorkbenchRoute()) return;
-    const discovered = [];
-    for (const link of document.querySelectorAll('a[href*="/artworks/"]')) {
-      const id = model.extractWorkId(link.href || link.getAttribute('href'));
-      if (!id) continue;
-      const card = findSourceCard(link, id);
-      const image = link.querySelector('img') || card.querySelector?.('img');
-      const userLink = card.querySelector?.('a[href*="/users/"]');
-      const titleText = image?.alt || link.getAttribute('aria-label') || '';
-      const thumbUrl = image?.currentSrc || image?.src || image?.dataset?.src || '';
-      discovered.push({ id, title: titleText, artist: userLink?.textContent?.trim() || '', thumbUrl });
-      const previousCard = sourceCards.get(id);
-      if (!previousCard?.isConnected || bookmarkControlIn(card)) sourceCards.set(id, card);
+  function scanDocument(links = document.querySelectorAll(linkSelector)) {
+    if (!isWorkbenchRoute() || pageSuspended) return;
+    const discovered = new Map();
+    for (const link of links) {
+      if (!link.isConnected) continue;
+      const id = model.extractWorkId(link.getAttribute('href')) || model.extractWorkId(link.href);
+      if (!id || previousPageLinks.get(link) === id) continue;
+      previousPageLinks.delete(link);
+      const image = link.querySelector('img') || link.closest('li,article,figure')?.querySelector(':scope > img, :scope > picture > img');
+      // Never walk the shared list or inspect every ancestor per artwork.
+      // Bookmark controls are resolved once, only if the API needs a fallback.
+      if (!image && discovered.has(id)) continue;
+      const previous = sourceLinks.get(id)?.deref();
+      if (previous !== link && (image || !previous?.isConnected)) sourceLinks.set(id, new WeakRef(link));
+      const title = image?.alt || link.getAttribute('aria-label') || '';
+      const src = image?.getAttribute('src') || '';
+      const thumbUrl = (image?.srcset && image.currentSrc)
+        || (src.startsWith('data:') && image?.dataset.src) || src || image?.dataset.src || '';
+      const record = store.get(id);
+      if (record && (!title || record.title === title || record.loaded)
+        && (!thumbUrl || record.thumbUrl === thumbUrl || (record.loaded && record.thumbUrl))) continue;
+      discovered.set(id, { id, title, thumbUrl });
     }
-
-    const changes = store.merge(discovered);
-    for (const record of changes.added) addThumbnail(record);
-    for (const record of changes.updated) updateThumbnail(record);
-    updateCounts();
-    syncFeedPagination();
-    applyFilter();
-    if (!currentWorkId && store.size > 0) selectWork(store.all()[0].id, false);
-    if (preloadOriginalsByDefault || manualPreloadRequested) scheduleAutoOriginalPreload();
+    if (!discovered.size) return;
+    const { added, updated } = store.merge(discovered.values());
+    if (store.size && !workspaceVisible) showWorkbench();
+    const parent = added.length > 1 ? document.createDocumentFragment() : feed;
+    for (const record of added) addThumbnail(record, parent);
+    if (parent !== feed) feed.append(parent);
+    for (const record of updated) updateThumbnail(record);
+    if (search.value || $('filter').value === 'unread') applyFilter();
+    else if (added.length) {
+      if (!emptyState.hidden) emptyState.hidden = true;
+      updateCounts();
+    }
+    if (!added.length) return;
+    if (!currentWorkId) selectWork(store.at(0).id, false);
+    else if ($('work-next').disabled) updateNavigation();
+    if (originalMode) scheduleAutoOriginalPreload();
   }
 
-  function addThumbnail(record) {
-    emptyState.hidden = true;
+  function addThumbnail(record, parent) {
     const button = document.createElement('button');
-    button.type = 'button';
     button.className = 'ppw-thumb';
     button.dataset.workId = record.id;
-    button.setAttribute('aria-label', record.title || `${t('workbenchArtwork', 'Artwork')} ${record.id}`);
+    button.setAttribute('aria-label', record.title || record.id);
+    if (!seenWorkIds.has(record.id)) unreadCount++;
+    else if ($('filter').value === 'unread') button.hidden = true;
+    if (batchMode) button.setAttribute('aria-pressed', 'false');
+    parent.appendChild(button);
+    thumbElements.set(record.id, button);
+    if (thumbElements.size <= 18) mountThumbnail(button, record);
+    else thumbObserver.observe(button);
+  }
 
+  function mountThumbnail(button, record) {
+    if (button.firstChild || !record) return;
     const image = document.createElement('img');
     image.alt = '';
     image.loading = 'lazy';
     image.decoding = 'async';
-    if (record.thumbUrl) image.src = record.thumbUrl;
     const check = document.createElement('span');
     check.className = 'ppw-check';
     check.textContent = '✓';
     check.setAttribute('aria-hidden', 'true');
     const label = document.createElement('span');
     label.className = 'ppw-thumb-label';
-    label.textContent = record.title || record.id;
-    button.append(image);
+    button.append(image, label, check);
     if (!seenWorkIds.has(record.id)) button.append(createUnreadMarker());
-    button.append(check, label);
-    button.addEventListener('click', event => onThumbnailClick(event, record.id));
-    feed.appendChild(button);
-    thumbElements.set(record.id, button);
-    renderOriginalState(record.id);
+    updateThumbnail(record);
+  }
+
+  function applyDetails(record, info) {
+    const changed = info.title !== record.title || info.artist !== record.artist;
+    updateThumbnail(store.update(record.id, {
+      title: info.title, artist: info.artist, pageCount: info.pageCount,
+      thumbUrl: info.urls.small || info.urls.regular || record.thumbUrl,
+      isUgoira: info.isUgoira, loaded: true
+    }));
+    if (changed && search?.value) applyFilter();
   }
 
   function updateThumbnail(record) {
     const button = thumbElements.get(record.id);
     if (!button) return;
-    const image = button.querySelector('img');
-    if (record.thumbUrl && !image.src) image.src = record.thumbUrl;
+    button.setAttribute('aria-label', record.title || record.id);
+    const image = button.firstChild;
+    if (!image) return;
+    if (record.thumbUrl && image.getAttribute('src') !== record.thumbUrl) image.src = record.thumbUrl;
     button.querySelector('.ppw-thumb-label').textContent = record.title || record.id;
-    button.setAttribute('aria-label', record.title || `${t('workbenchArtwork', 'Artwork')} ${record.id}`);
     let badge = button.querySelector('.ppw-badge');
-    const badgeText = record.isUgoira ? t('workbenchUgoiraBadge', 'Ugoira') : record.pageCount > 1 ? `${record.pageCount}P` : '';
+    const badgeText = record.isUgoira ? t('动图', 'Ugoira') : record.pageCount > 1 ? `${record.pageCount}P` : '';
     if (badgeText && !badge) {
       badge = document.createElement('span');
       badge.className = 'ppw-badge';
@@ -670,13 +811,24 @@
   }
 
   function setOriginalState(id, patch) {
-    originalStates.set(id, { ...originalStates.get(id), ...patch });
+    const previous = originalStates.get(id);
+    const next = { ...previous, ...patch };
+    if (previous?.url !== next.url) {
+      const old = originalIdsByUrl.get(previous?.url);
+      old?.delete(id);
+      if (old && !old.size) originalIdsByUrl.delete(previous.url);
+      if (!originalIdsByUrl.has(next.url)) originalIdsByUrl.set(next.url, new Set());
+      originalIdsByUrl.get(next.url).add(id);
+    }
+    if (previous?.state === 'cached') cachedCount--;
+    if (next.state === 'cached') cachedCount++;
+    originalStates.set(id, next);
     renderOriginalState(id);
   }
 
   function renderOriginalState(id) {
     const button = thumbElements.get(id), value = originalStates.get(id);
-    if (!button || !value) return;
+    if (!value?.state || !button?.firstChild) return;
     let bar = button.querySelector('.ppw-cache-progress');
     if (!bar) {
       bar = document.createElement('span'); bar.className = 'ppw-cache-progress';
@@ -686,10 +838,10 @@
     bar.dataset.indeterminate = String(value.state === 'loading' && value.progress == null);
     bar.style.setProperty('--progress', `${value.progress || 0}%`);
     button.dataset.originalState = value.state;
-    const labels = {
-      queued: t('originalQueued', 'First original queued'), loading: t('originalLoading', 'Loading first original'),
-      cached: t('originalCached', 'First original cached · ready to save'), failed: t('originalFailed', 'First original failed · retry with Load page originals'),
-      paused: t('originalPaused', 'First original paused'), released: t('originalReleased', 'First original cache released · load again when needed')
+    const labels = renderOriginalState.labels ||= {
+      queued: t('首张原图等待加载', 'First original queued'), loading: t('首张原图加载中', 'Loading first original'),
+      cached: t('首张原图已缓存 · 可直接保存', 'First original cached · ready to save'), failed: t('首张原图加载失败 · 点击加载本页原图重试', 'First original failed · retry with Load page originals'),
+      paused: t('首张原图加载已暂停', 'First original paused'), released: t('首张原图缓存已释放 · 使用时重新加载', 'First original cache released · load again when needed')
     };
     const status = (labels[value.state] || '') + (value.state === 'loading' && value.progress != null ? ` ${Math.floor(value.progress)}%` : '');
     const name = store.get(id)?.title || id;
@@ -702,74 +854,73 @@
       selectWork(id);
       return;
     }
-    const visible = visibleRecords();
-    const index = visible.findIndex(record => record.id === id);
-    const anchor = visible.findIndex(record => record.id === lastBatchWorkId);
-    if (event.shiftKey && anchor >= 0 && index >= 0) {
-      const [start, end] = [Math.min(anchor, index), Math.max(anchor, index)];
-      const shouldSelect = !batchSelection.has(id);
-      visible.slice(start, end + 1).forEach(record => {
-        if (shouldSelect) batchSelection.add(record.id);
-        else batchSelection.delete(record.id);
-      });
-    } else if (batchSelection.has(id)) {
-      batchSelection.delete(id);
-    } else {
-      batchSelection.add(id);
+    let ids = [id];
+    if (event.shiftKey && lastBatchWorkId) {
+      const visible = visibleRecords();
+      const index = visible.findIndex(record => record.id === id);
+      const anchor = visible.findIndex(record => record.id === lastBatchWorkId);
+      if (anchor >= 0 && index >= 0) {
+        ids = visible.slice(Math.min(anchor, index), Math.max(anchor, index) + 1).map(record => record.id);
+      }
+    }
+    const select = !batchSelection.has(id);
+    for (const target of ids) {
+      if (select) batchSelection.add(target);
+      else batchSelection.delete(target);
     }
     lastBatchWorkId = id;
-    renderBatchSelection();
+    renderBatchSelection(ids);
   }
 
   async function selectWork(id, scrollIntoView = true) {
-    if (!store.get(id)) return;
+    if (!store.get(id) || (currentWorkId === id && selectionController &&
+      !selectionController.signal.aborted && error.hidden)) return;
     selectionController?.abort();
-    previewController?.abort();
-    nextPrefetchController?.abort();
+    cancelPreview();
+    const previousPrefetch = nextPrefetchController;
     selectionController = new AbortController();
     const signal = selectionController.signal;
+    previewImage.style.setProperty('--shift', store.indexOf(id) < store.indexOf(currentWorkId) ? '-9px' : '9px');
+    const previous = thumbElements.get(currentWorkId);
+    previous?.classList.remove('selected');
+    previous?.removeAttribute('aria-current');
     currentWorkId = String(id);
     currentInfo = null;
     currentPage = 0;
-    markWorkSeen(currentWorkId);
     resetZoom();
-    for (const [workId, button] of thumbElements) {
-      button.classList.toggle('selected', workId === currentWorkId);
-    }
     const selectedButton = thumbElements.get(currentWorkId);
-    selectedButton?.querySelector('.ppw-unread')?.remove();
+    selectedButton?.classList.add('selected');
+    selectedButton?.setAttribute('aria-current', 'true');
     if (scrollIntoView) selectedButton?.scrollIntoView({ block: 'nearest' });
-    updateCounts();
-    if (shadow.getElementById('ppw-filter').value === 'unread') applyFilter();
+    if ($('filter').value === 'unread') applyFilter();
+    else updateNavigation();
 
     const record = store.get(currentWorkId);
     setViewerLoading(record);
     const version = ++requestVersion;
     try {
-      const info = await window.PixivPlusAPI.getWorkInfo(currentWorkId, { signal, priority: 'foreground' });
+      const request = window.PixivPlusAPI.getWorkInfo(currentWorkId, {
+        signal, priority: 'foreground', onPreview(url) {
+          if (signal.aborted || requestVersion !== version) return;
+          poster.src = url;
+          poster.hidden = false;
+          poster.classList.add('ready');
+        }
+      });
+      // Register this consumer first if it is the prefetched neighbor.
+      previousPrefetch?.abort();
+      const info = await request;
       if (signal.aborted || version !== requestVersion || currentWorkId !== String(id)) return;
       currentInfo = info;
-      const updated = store.update(id, {
-        title: info.title,
-        artist: info.artist,
-        thumbUrl: info.urls.small || info.urls.regular || record.thumbUrl,
-        pageCount: info.pageCount,
-        isUgoira: info.isUgoira,
-        loaded: true
-      });
-      updateThumbnail(updated);
+      applyDetails(record, info);
       renderInfo();
       showPage(0);
       prefetchNext();
     } catch (fetchError) {
       if (version !== requestVersion || signal.aborted) return;
       loading.hidden = true;
-      error.textContent = friendlyError(fetchError);
+      error.firstElementChild.textContent = friendlyError(fetchError);
       error.hidden = false;
-      if (record.thumbUrl) {
-        previewImage.src = record.thumbUrl;
-        previewImage.hidden = false;
-      }
     }
   }
 
@@ -783,120 +934,177 @@
     previewBlob = null;
     previewImage.removeAttribute('src');
     if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
-    shadow.getElementById('ppw-current-title').textContent = record.title || `${t('workbenchArtwork', 'Artwork')} ${record.id}`;
-    title.textContent = record.title || `${t('workbenchArtwork', 'Artwork')} ${record.id}`;
-    facts.textContent = t('workbenchLoadingDetails', 'Loading artwork details…');
-    tags.replaceChildren();
-    artist.textContent = (record.artist || 'P').slice(0, 1).toUpperCase();
+    poster.classList.remove('ready');
+    poster.removeAttribute('src');
+    poster.hidden = !record.thumbUrl;
+    if (record.thumbUrl) poster.src = record.thumbUrl;
+    title.title = title.textContent = record.title || `${t('作品','Artwork')} ${record.id}`;
+    facts.title = facts.textContent = t('正在载入作品…','Loading artwork…');
+    tags.open = false;
+    tags.hidden = true;
     downloadAllButton.hidden = true;
-    shadow.getElementById('ppw-page-nav').hidden = true;
+    downloadCurrentButton.disabled = bookmarkButton.disabled = true;
+    bookmarkButton.classList.remove('active');
+    bookmarkButton.setAttribute('aria-pressed', 'false');
+    bookmarkButton.removeAttribute('aria-busy');
+    labelButton(bookmarkButton, ui.t('Bookmark'));
+    labelButton(downloadCurrentButton, ui.t('Download original'));
+    $('page-nav').hidden = true;
+  }
+
+  function labelButton(button, label) {
+    button.title = button.querySelector('.label').textContent = label;
+    button.setAttribute('aria-label', label);
   }
 
   function renderInfo() {
     if (!currentInfo) return;
     bookmarkButton.disabled = bookmarkRequests.has(currentWorkId);
-    shadow.getElementById('ppw-current-title').textContent = currentInfo.title;
-    title.textContent = currentInfo.title;
-    artist.textContent = (currentInfo.artist || 'P').slice(0, 1).toUpperCase();
+    title.title = title.textContent = currentInfo.title || currentWorkId;
     bookmarkButton.classList.toggle('active', Boolean(currentInfo.isBookmarked));
-    bookmarkButton.querySelector('span').textContent = currentInfo.isBookmarked ? '♥' : '♡';
-    bookmarkButton.querySelector('.label').textContent = currentInfo.isBookmarked
-      ? t('workbenchBookmarked', 'Bookmarked')
-      : t('workbenchBookmark', 'Bookmark');
-    downloadAllButton.hidden = currentInfo.pageCount <= 1 && !currentInfo.isUgoira;
-    tags.replaceChildren();
-    tags.classList.remove('expanded');
-    for (const [index, tag] of currentInfo.tags.entries()) {
-      const span = document.createElement('span');
-      span.className = `ppw-tag${index >= 2 ? ' extra' : ''}`;
-      span.textContent = `#${tag}`;
-      tags.appendChild(span);
+    bookmarkButton.setAttribute('aria-pressed', String(currentInfo.isBookmarked));
+    bookmarkButton.setAttribute('aria-busy', String(bookmarkButton.disabled));
+    labelButton(bookmarkButton, currentInfo.isBookmarked ? t('已收藏','Bookmarked') : ui.t('Bookmark'));
+    labelButton(downloadAllButton, ui.t(allPages ? 'Download all pages' : 'Choose pages'));
+    labelButton(downloadCurrentButton, currentInfo.isUgoira ? t('下载动图 ZIP','Download ZIP') : ui.t('Download original'));
+    downloadAllButton.hidden = currentInfo.pageCount <= 1 || currentInfo.isUgoira;
+    const list = currentInfo.tags;
+    tags.hidden = !list.length;
+    tags.firstElementChild.textContent = '#' + list.slice(0, 2).join('   #') + (list.length > 2 ? `   +${list.length - 2}` : '');
+    tags.lastElementChild.textContent = '#' + list.join('    #');
+  }
+
+  function cancelPreview() {
+    if (!previewController) return;
+    previewController.abort();
+    previewController = null;
+    if (currentPage === 0 && !preloadRun && originalStates.get(currentWorkId)?.state === 'loading') {
+      setOriginalState(currentWorkId, { state: 'paused', progress: 0 });
     }
-    if (currentInfo.tags.length > 2) {
-      const more = document.createElement('button');
-      more.type = 'button';
-      more.className = 'ppw-tag more';
-      more.textContent = `+${currentInfo.tags.length - 2}`;
-      more.setAttribute('aria-expanded', 'false');
-      more.addEventListener('click', () => {
-        const expanded = tags.classList.toggle('expanded');
-        more.setAttribute('aria-expanded', String(expanded));
-        more.textContent = expanded ? t('workbenchCollapseTags', 'Less') : `+${currentInfo.tags.length - 2}`;
-        scheduleInfoIslandPosition();
-      });
-      tags.appendChild(more);
-    }
-    scheduleInfoIslandPosition();
   }
 
   function showPage(index, loadedBlob = null) {
-    if (!currentInfo) return;
-    previewController?.abort();
-    const max = currentInfo.pageUrls.length - 1;
-    currentPage = clamp(index, 0, max);
-    resetZoom();
-    const page = currentInfo.pageUrls[currentPage];
-    const originalUrl = page?.original || currentInfo.urls.original || '';
-    const regularUrl = page?.regular || currentInfo.urls.regular || currentInfo.urls.small;
-    const cached = loadedBlob || (originalMode && window.PixivPlusOriginalCache.peek(originalUrl));
+    if (!currentInfo || index < 0 || index >= currentInfo.pageUrls.length) return;
+    cancelPreview();
+    const workId = currentWorkId;
+    const page = currentInfo.pageUrls[index];
+    const originalUrl = page.original;
+    const regularUrl = page.regular || (index === 0 && (currentInfo.urls.regular || currentInfo.urls.small));
+    const cached = loadedBlob || (originalMode && originalUrl && window.PixivPlusOriginalCache.peek(originalUrl));
+    const upgrade = loadedBlob && index === currentPage && !previewImage.hidden;
+    if (!upgrade) {
+      // Bookmark and preference changes also render the toolbar. Only a
+      // different image should clear confirmed dimensions and format.
+      facts.title = facts.textContent = currentInfo.artist;
+      if (index !== currentPage) previewImage.style.setProperty('--shift', index < currentPage ? '-9px' : '9px');
+      resetZoom();
+    }
+    currentPage = index;
+    if (index > 0) poster.hidden = true;
     previewBlob = cached || null;
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     previewObjectUrl = cached ? URL.createObjectURL(cached) : null;
-    const url = previewObjectUrl || regularUrl || originalUrl;
-    loading.hidden = false;
+    loading.hidden = Boolean(upgrade);
     error.hidden = true;
-    previewImage.hidden = true;
-    previewImage.alt = `${currentInfo.title} - ${currentPage + 1}`;
-    previewImage.onload = () => {
-      loading.hidden = true;
-      previewImage.hidden = false;
-      const format = extensionFromUrl(page?.original || url);
-      const animation = currentInfo.isUgoira ? ` · ${t('workbenchUgoiraBadge', 'Ugoira')}` : '';
-      facts.textContent = `${currentInfo.artist} · ${previewImage.naturalWidth}×${previewImage.naturalHeight} · ${format}${animation}`;
-      scheduleInfoIslandPosition();
-    };
-    previewImage.onerror = () => {
-      // Some host-page policies may disallow blob previews; file saving still
-      // uses the cached bytes even when display needs the original URL.
-      if (previewObjectUrl) {
-        URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null;
-        previewImage.src = originalUrl;
+    previewImage.hidden = !upgrade;
+    previewImage.alt = `${currentInfo.title} - ${index + 1}`;
+    downloadCurrentButton.disabled = !originalUrl && !currentInfo.isUgoira;
+    const sources = [...new Set([previewObjectUrl, regularUrl, originalUrl].filter(Boolean))];
+    let transferring = Boolean(originalUrl && originalMode && !cached);
+    let waiting = false;
+    const displayNext = () => {
+      // A missing or failed regular preview must not trigger another GET for
+      // the original while the shared cache is already downloading it.
+      if (transferring && sources[0] === originalUrl) { waiting = true; return; }
+      const url = sources.shift();
+      if (!url) {
+        loading.hidden = true;
+        error.firstElementChild.textContent = t('无法加载这张预览图', 'Could not load this preview');
+        error.hidden = false;
+        previewImage.hidden = true;
         return;
       }
-      loading.hidden = true;
-      error.textContent = t('workbenchImageFailed', 'Could not load this preview');
-      error.hidden = false;
+      previewImage.dataset.originalUrl = url === previewObjectUrl || url === originalUrl ? originalUrl : '';
+      previewImage.src = url;
     };
-    previewImage.src = url;
-    previewImage.dataset.originalUrl = cached || url === originalUrl ? originalUrl : '';
+    previewImage.onload = () => {
+      if (!workspaceVisible || currentWorkId !== workId || currentPage !== index) return;
+      loading.hidden = true;
+      // The regular preview can already be on screen by the time /pages
+      // resolves. Avoid fading that same image out and back in.
+      previewImage.classList.toggle('continuous', !!upgrade ||
+        (!poster.hidden && poster.classList.contains('ready') && poster.complete &&
+          poster.naturalWidth > 0 && poster.src === previewImage.src));
+      poster.hidden = true;
+      poster.removeAttribute('src');
+      previewImage.hidden = false;
+      markWorkSeen(workId);
+      const format = extensionFromUrl(originalUrl || previewImage.src);
+      const animation = currentInfo.isUgoira ? ` · ${t('动图', 'Ugoira')}` : '';
+      const pixels = previewImage.naturalWidth + '×' + previewImage.naturalHeight;
+      const size = previewImage.dataset.originalUrl ? pixels : page.size || ui.t('Preview') + ' ' + pixels;
+      facts.title = facts.textContent = `${currentInfo.artist} · ${size} · ${format}${animation}`;
+    };
+    previewImage.onerror = () => {
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+        previewObjectUrl = null;
+        previewBlob = null;
+      }
+      displayNext();
+    };
+    // Never substitute the first image for a missing later page.
     const multi = currentInfo.pageUrls.length > 1;
-    shadow.getElementById('ppw-page-nav').hidden = !multi;
-    pageLabel.textContent = multi ? `${currentPage + 1} / ${currentInfo.pageUrls.length}` : '';
-    shadow.getElementById('ppw-page-prev').disabled = currentPage === 0;
-    shadow.getElementById('ppw-page-next').disabled = currentPage === max;
-    if (originalUrl && originalMode && !cached) {
-      const workId = currentWorkId, pageIndex = currentPage;
-      previewController = new AbortController();
-      const { signal } = previewController;
-      if (pageIndex === 0) setOriginalState(workId, { url: originalUrl, state: 'loading', progress: null });
+    $('page-nav').hidden = !multi;
+    if (!upgrade || shadow.activeElement !== $('index')) $('index').value = String(index+1);
+    pageLabel.textContent = multi ? '/ ' + currentInfo.pageUrls.length : '';
+    $('page-prev').disabled = index === 0;
+    $('page-next').disabled = index === currentInfo.pageUrls.length - 1;
+    if (index === 0 && originalUrl) {
+      const retained = window.PixivPlusOriginalCache.has(originalUrl);
+      if (retained) setOriginalState(workId, { url: originalUrl, state: 'cached', progress: 100 });
+      else if (!originalStates.has(workId)) setOriginalState(workId, { url: originalUrl });
+    }
+    if (transferring) {
+      const controller = new AbortController();
+      previewController = controller;
+      const { signal } = controller;
+      if (index === 0) setOriginalState(workId, { url: originalUrl, state: 'loading', progress: null });
       window.PixivPlusOriginalCache.get(originalUrl, { signal, onProgress: value => {
-        if (pageIndex === 0) setOriginalState(workId, { state: 'loading', progress: value.total > 0 ? Math.min(99, value.received / value.total * 100) : null });
+        if (index === 0) setOriginalState(workId, { state: 'loading', progress: value.total > 0 ? Math.min(99, value.received / value.total * 100) : null });
       } }).then(blob => {
-        if (signal.aborted || currentWorkId !== workId || currentPage !== pageIndex) return;
-        if (pageIndex === 0) setOriginalState(workId, { state: window.PixivPlusOriginalCache.has(originalUrl) ? 'cached' : 'released', progress: 100 });
-        showPage(pageIndex, blob);
-      }).catch(failure => {
-        if (pageIndex === 0 && !signal.aborted) setOriginalState(workId, { state: 'failed', progress: 0 });
-      });
+        if (signal.aborted || currentWorkId !== workId || currentPage !== index) return;
+        if (index === 0) {
+          preloadedOriginalWorkIds.add(workId);
+          failedOriginalWorkIds.delete(workId);
+          setOriginalState(workId, { state: window.PixivPlusOriginalCache.has(originalUrl) ? 'cached' : 'released', progress: 100 });
+        }
+        showPage(index, blob);
+      }).catch(() => {
+        if (signal.aborted) return;
+        if (index === 0) setOriginalState(workId, { state: 'failed', progress: 0 });
+        transferring = false;
+        if (waiting) displayNext();
+      }).finally(() => { if (previewController === controller) previewController = null; });
+    }
+    displayNext();
+  }
+
+  function adjacentWork(delta) {
+    for (let i = store.indexOf(currentWorkId) + delta; i >= 0 && i < store.size; i += delta) {
+      const record = store.at(i);
+      if (!thumbElements.get(record.id)?.hidden) return record;
     }
   }
 
+  function updateNavigation() {
+    $('work-prev').disabled = !adjacentWork(-1);
+    $('work-next').disabled = !adjacentWork(1);
+  }
+
   function moveWork(delta) {
-    const visible = visibleRecords();
-    if (!visible.length) return;
-    const currentIndex = visible.findIndex(record => record.id === currentWorkId);
-    const nextIndex = clamp((currentIndex < 0 ? 0 : currentIndex) + delta, 0, visible.length - 1);
-    if (visible[nextIndex]) selectWork(visible[nextIndex].id);
+    const next = adjacentWork(delta);
+    if (next) selectWork(next.id);
   }
 
   function visibleRecords() {
@@ -921,15 +1129,14 @@
       'button[title*="ブックマーク"]',
       'button[title*="收藏"]'
     ].join(','));
-    if (marker) return marker.matches('button') ? marker : (marker.querySelector('button') || marker);
-    const buttons = [...card.querySelectorAll('button')]
-      .filter(button => !button.classList.contains('pp-download-btn'));
-    return buttons.length === 1 ? buttons[0] : null;
+    if (marker) return marker.closest('button') || marker.querySelector('button') || marker;
+    return null;
   }
 
   function nativeBookmarkButton(workId) {
-    const card = sourceCards.get(String(workId));
-    return card?.isConnected ? bookmarkControlIn(card) : null;
+    const link = sourceLinks.get(String(workId))?.deref();
+    if (!link?.isConnected || model.extractWorkId(link.href) !== String(workId)) return null;
+    return bookmarkControlIn(findSourceCard(link, String(workId)));
   }
 
   async function bookmarkCurrentWork() {
@@ -939,10 +1146,17 @@
     if (bookmarkRequests.has(workId)) return;
     bookmarkRequests.add(workId);
     bookmarkButton.disabled = true;
+    bookmarkButton.setAttribute('aria-busy', 'true');
     try {
       // Reconcile first: another tab or the native site may have changed it.
-      const fresh = await window.PixivPlusAPI.getWorkInfo(workId, { fresh: true, priority: 'foreground' });
-      try {
+      const wanted = !info.isBookmarked;
+      const fresh = await window.PixivPlusAPI.getWorkInfo(workId, { fresh: true, bookmarkOnly: true, priority: 'foreground' });
+      // A second tab may already have performed the action shown by our UI.
+      // Do not undo it just because our local icon was stale.
+      if (fresh.isBookmarked === wanted) {
+        info.isBookmarked = wanted;
+        info.bookmarkId = fresh.bookmarkId;
+      } else try {
         if (fresh.isBookmarked) {
           await window.PixivPlusAPI.unbookmarkWork(workId, fresh.bookmarkId);
           info.isBookmarked = false;
@@ -961,7 +1175,7 @@
         let confirmed = false;
         for (let attempt = 0; attempt < 5; attempt++) {
           await new Promise(resolve => setTimeout(resolve, 600));
-          const result = await window.PixivPlusAPI.getWorkInfo(workId, { fresh: true, priority: 'foreground' });
+          const result = await window.PixivPlusAPI.getWorkInfo(workId, { fresh: true, bookmarkOnly: true, priority: 'foreground' });
           if (result.isBookmarked === !fresh.isBookmarked) {
             info.isBookmarked = result.isBookmarked;
             info.bookmarkId = result.bookmarkId;
@@ -974,27 +1188,39 @@
         currentInfo.isBookmarked = info.isBookmarked;
         currentInfo.bookmarkId = info.bookmarkId;
         renderInfo();
-        showToast(t('workbenchBookmarkUpdated', 'Bookmark updated'));
+        showToast(t('收藏状态已更新', 'Bookmark updated'));
       }
     } catch (bookmarkError) {
       console.warn('[PixivPlus] Bookmark update failed', bookmarkError);
-      if (currentWorkId === workId) showToast(t('workbenchBookmarkFailed', 'Could not update bookmark'));
+      if (currentWorkId === workId) showToast(t('收藏状态更新失败', 'Could not update bookmark'));
     } finally {
       bookmarkRequests.delete(workId);
-      bookmarkButton.disabled = bookmarkRequests.has(currentWorkId);
+      bookmarkButton.disabled = !currentInfo || bookmarkRequests.has(currentWorkId);
+      bookmarkButton.setAttribute('aria-busy', String(bookmarkRequests.has(currentWorkId)));
+    }
+  }
+
+  async function downloadAction(method, ...args) {
+    try {
+      const api = await window.PixivPlusLoadDownloads();
+      if (!workspaceVisible) return;
+      if (method === 'openQueue') window.PixivPlusDownloadPanel.openQueue();
+      else await api[method](...args);
+    } catch {
+      showToast(window.PixivPlusUI.t('Refresh Pixiv and try again'));
     }
   }
 
   function downloadCurrentPage() {
     if (!currentInfo) return;
     if (currentInfo.isUgoira) {
-      window.PixivPlusDownload.downloadAllWork(currentInfo);
+      downloadAction('downloadAllWork', currentInfo);
       return;
     }
     const page = currentInfo.pageUrls[currentPage];
     if (!page?.original) return;
     const filename = window.PixivPlusAPI.generateFilename(currentInfo, currentPage);
-    window.PixivPlusDownload.downloadFile(page.original, filename, currentInfo.tags, {
+    downloadAction('downloadFile', page.original, filename, currentInfo.tags, {
       thumbUrl: page.regular || currentInfo.urls.small || currentInfo.urls.regular || '',
       title: currentInfo.title,
       artist: currentInfo.artist,
@@ -1010,52 +1236,61 @@
   function setBatchMode(value) {
     batchMode = Boolean(value);
     shell.classList.toggle('batch', batchMode);
-    shadow.getElementById('ppw-batch-toggle').classList.toggle('active', batchMode);
+    const toggle = $('batch-toggle');
+    toggle.classList.toggle('active', batchMode);
+    toggle.setAttribute('aria-pressed', String(batchMode));
     if (!batchMode) {
       batchSelection.clear();
       lastBatchWorkId = null;
-    } else if (currentWorkId) {
+    } else if (currentWorkId && !thumbElements.get(currentWorkId)?.hidden) {
       batchSelection.add(currentWorkId);
       lastBatchWorkId = currentWorkId;
     }
     renderBatchSelection();
   }
 
-  function renderBatchSelection() {
-    for (const [id, button] of thumbElements) button.classList.toggle('batch-selected', batchSelection.has(id));
-    batchCount.textContent = t('workbenchSelectedCount', '{count} selected').replace('{count}', String(batchSelection.size));
+  function renderBatchSelection(ids = thumbElements.keys()) {
+    for (const id of ids) {
+      const button = thumbElements.get(id);
+      if (!button) continue;
+      const selected = batchSelection.has(id);
+      button.classList.toggle('batch-selected', selected);
+      if (batchMode) button.setAttribute('aria-pressed', String(selected));
+      else button.removeAttribute('aria-pressed');
+    }
+    batchCount.textContent = t('已选择 {count} 项', '{count} selected').replace('{count}', String(batchSelection.size));
     batchBar.hidden = !batchMode;
-    shadow.getElementById('ppw-batch-download').disabled = batchSelection.size === 0;
+    $('batch-download').disabled = batchSelection.size === 0;
   }
 
   async function downloadBatch() {
     const ids = [...batchSelection];
     if (!ids.length) return;
     setBatchMode(false);
-    showToast(t('workbenchBatchQueued', 'Preparing selected artworks…'));
-    await window.PixivPlusDownload.downloadWorks(ids);
+    showToast(t('正在准备所选作品…', 'Preparing selected artworks…'));
+    await downloadAction('downloadWorks', ids);
   }
 
   function applyFilter() {
     if (!shadow) return;
-    const filter = shadow.getElementById('ppw-filter').value;
-    let selectionChanged = false;
+    const filter = $('filter').value;
+    const query = search.value.trim().toLowerCase();
+    let count = 0, selectionChanged = false;
     for (const record of store.all()) {
-      const visible = filter === 'all'
-        || (filter === 'unread' && (record.id === currentWorkId || !seenWorkIds.has(record.id)));
+      const visible = (filter === 'all' || record.id === currentWorkId || !seenWorkIds.has(record.id))
+        && (!query || record.id.includes(query) || record.title.toLowerCase().includes(query) || record.artist.toLowerCase().includes(query));
       const button = thumbElements.get(record.id);
-      if (button) button.hidden = !visible;
+      if (button && button.hidden === visible) button.hidden = !visible;
+      if (visible) count++;
       if (!visible) {
         if (batchSelection.delete(record.id)) selectionChanged = true;
         if (lastBatchWorkId === record.id) lastBatchWorkId = null;
       }
     }
     if (selectionChanged) renderBatchSelection();
-    const visible = visibleRecords();
-    if (visible.length && !visible.some(record => record.id === currentWorkId)) selectWork(visible[0].id, false);
-    emptyState.hidden = store.size > 0 && visible.length > 0;
-    if (!emptyState.hidden && store.size > 0) emptyState.textContent = t('workbenchNoMatches', 'No loaded artworks match this filter');
-    updateCounts();
+    emptyState.hidden = count > 0;
+    updateNavigation();
+    updateCounts(count);
   }
 
   function cycleDensity() {
@@ -1067,14 +1302,26 @@
   function applyDensity() {
     if (!shell) return;
     shell.dataset.density = density;
-    shadow.getElementById('ppw-density').textContent = density === 'compact' ? '▦' : density === 'filmstrip' ? '▤' : '▥';
+    $('density').title = $('density').getAttribute('aria-label') + ' · ' + (density === 'compact' ? 3 : density === 'balanced' ? 2 : 1);
   }
 
   function bindResizer() {
-    const resizer = shadow.getElementById('ppw-resizer');
+    const resizer = $('resizer');
     let startX = 0;
     let startWidth = 0;
+    resizer.setAttribute('aria-valuenow', String(leftWidth));
+    resizer.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const width = event.key === 'Home' ? 240 : event.key === 'End' ? 520 : leftWidth + (event.key === 'ArrowLeft' ? -10 : 10);
+      leftWidth = Math.round(clamp(width, 240, Math.min(520, window.innerWidth * .5)));
+      shell.style.setProperty('--ppw-left-width', leftWidth + 'px');
+      resizer.setAttribute('aria-valuenow', String(leftWidth));
+      chrome.storage.local.set({ workbenchLeftWidth: leftWidth });
+    });
+    resizer.addEventListener('lostpointercapture', () => resizer.classList.remove('dragging'));
     resizer.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
       startX = event.clientX;
       startWidth = leftWidth;
       resizer.classList.add('dragging');
@@ -1084,6 +1331,13 @@
       if (!resizer.hasPointerCapture(event.pointerId)) return;
       leftWidth = clamp(startWidth + event.clientX - startX, 240, Math.min(520, window.innerWidth * 0.5));
       shell.style.setProperty('--ppw-left-width', `${leftWidth}px`);
+      resizer.setAttribute('aria-valuenow', String(Math.round(leftWidth)));
+    });
+    resizer.addEventListener('pointercancel', event => {
+      if (!resizer.hasPointerCapture(event.pointerId)) return;
+      leftWidth = startWidth;
+      shell.style.setProperty('--ppw-left-width', leftWidth + 'px');
+      resizer.setAttribute('aria-valuenow', String(leftWidth));
     });
     resizer.addEventListener('pointerup', event => {
       if (!resizer.hasPointerCapture(event.pointerId)) return;
@@ -1099,38 +1353,56 @@
     window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
     setTimeout(() => {
       nativeLoadRequested = false;
-      scanDocument();
     }, 900);
   }
 
   function onWheel(event) {
-    if (!currentInfo || previewImage.hidden) return;
+    if (!currentInfo || previewImage.hidden || event.ctrlKey || !event.deltaY) return;
     event.preventDefault();
-    setZoom(zoom * (event.deltaY > 0 ? 0.88 : 1.14));
+    setZoom(zoom * Math.exp(clamp(-event.deltaY * (event.deltaMode ? .04 : .0016), -.26, .26)), event);
   }
 
   function onPointerDown(event) {
-    if (zoom <= 1 || imageDragActive || ![0, 1].includes(event.button)
-      || event.target.closest?.('button,a,input,select,textarea,.ppw-details')) return;
+    if (imageDragActive || ![0, 1].includes(event.button)
+      || event.target.closest?.('button,a,input,select,textarea')) return;
+    if (zoom === 1) {
+      if (event.pointerType === 'touch') {
+        pointerStart = event.isPrimary && !previewImage.hidden
+          ? { swipe:true, id:event.pointerId, x:event.clientX, y:event.clientY } : null;
+      }
+      return;
+    }
     // Leave a plain mouse drag on the image to the browser, at every zoom.
     // Shift/middle-button, touch, and the empty stage still pan the canvas.
     if (event.target === previewImage && event.button === 0 && !event.shiftKey && event.pointerType !== 'touch') return;
     event.preventDefault();
+    previewImage.classList.remove('smooth');
     pointerStart = { id: event.pointerId, x: event.clientX, y: event.clientY, panX, panY };
     event.currentTarget.dataset.panning = 'true';
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function onPointerMove(event) {
-    if (!pointerStart || pointerStart.id !== event.pointerId) return;
+    if (!pointerStart || pointerStart.swipe || pointerStart.id !== event.pointerId) return;
     panX = pointerStart.panX + event.clientX - pointerStart.x;
     panY = pointerStart.panY + event.clientY - pointerStart.y;
-    applyTransform();
+    if (!transformQueued) {
+      transformQueued = true;
+      requestAnimationFrame(() => { transformQueued = false; applyTransform(); });
+    }
   }
 
   function onPointerUp(event) {
     if (!pointerStart || pointerStart.id !== event.pointerId) return;
+    const start = pointerStart;
     pointerStart = null;
+    if (start.swipe) {
+      const dx = start.x - event.clientX, dy = start.y - event.clientY;
+      if (event.type !== 'pointerup' || Math.max(Math.abs(dx), Math.abs(dy)) < 44) return;
+      if (Math.abs(dy) > Math.abs(dx)) moveWork(Math.sign(dy));
+      else showPage(currentPage + Math.sign(dx));
+      return;
+    }
     event.currentTarget.dataset.panning = 'false';
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   }
@@ -1140,7 +1412,7 @@
       event.preventDefault();
       return;
     }
-    const originalUrl = currentInfo.pageUrls[currentPage]?.original || currentInfo.urls.original;
+    const originalUrl = currentInfo.pageUrls[currentPage]?.original;
     const imageUrl = originalUrl || previewImage.currentSrc || previewImage.src;
     if (!imageUrl) { event.preventDefault(); return; }
     let url;
@@ -1191,95 +1463,99 @@
     imageDragActive = false;
   }
 
-  function setZoom(value) {
-    zoom = clamp(value, 1, 8);
-    if (zoom === 1) { panX = 0; panY = 0; }
+  let focusTween;
+  function setZoom(value, event, smooth = false) {
+    const next = clamp(value, 1, 8);
+    if (next === zoom) return;
+    focusTween?.cancel();
+    previewImage.classList.toggle('smooth', smooth);
+    const rect = event && $('stage').getBoundingClientRect();
+    const x = rect ? event.clientX - rect.x - rect.width / 2 : 0;
+    const y = rect ? event.clientY - rect.y - rect.height / 2 : 0;
+    panX = x + (panX - x) * next / zoom;
+    panY = y + (panY - y) * next / zoom;
+    zoom = next;
     applyTransform();
+    if (shadow) {
+      $('zoom-reset').textContent = Math.round(zoom * 100) + '%';
+      $('zoom-out').disabled = zoom === 1;
+      $('zoom-in').disabled = zoom === 8;
+    }
   }
 
   function resetZoom() {
-    zoom = 1;
-    panX = 0;
-    panY = 0;
-    applyTransform();
+    focusTween?.cancel();
+    if (pointerStart) $('stage').dataset.panning = 'false';
+    pointerStart = null;
+    setZoom(1);
   }
 
   function applyTransform() {
-    if (previewImage) previewImage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
-    scheduleInfoIslandPosition();
+    const dx = imageWidth * (zoom - 1) / 2, dy = imageHeight * (zoom - 1) / 2;
+    panX = clamp(panX, -dx, dx);
+    panY = clamp(panY, -dy, dy);
+    previewImage.style.transform = zoom === 1 ? '' : `translate(${panX}px,${panY}px) scale(${zoom})`;
   }
 
-  function scheduleInfoIslandPosition() {
-    if (infoPositionQueued) return;
-    infoPositionQueued = true;
-    requestAnimationFrame(() => {
-      infoPositionQueued = false;
-      positionInfoIsland();
-    });
-  }
-
-  function positionInfoIsland() {
-    if (!details || !previewImage || previewImage.hidden || !workspaceVisible) return;
-    const stage = shadow.getElementById('ppw-stage');
-    const stageRect = stage.getBoundingClientRect();
-    const imageRect = previewImage.getBoundingClientRect();
-    if (!stageRect.width || !stageRect.height || !imageRect.width || !imageRect.height) return;
-
-    const rightSpace = stageRect.right - imageRect.right;
-    if (rightSpace >= 204) {
-      details.dataset.placement = 'side';
-      details.dataset.overlay = 'false';
-      const width = clamp(rightSpace - 26, 184, 220);
-      details.style.width = `${width}px`;
-      details.style.left = `${imageRect.right - stageRect.left + 14}px`;
-      const maxTop = Math.max(12, stageRect.height - details.offsetHeight - 12);
-      const top = clamp(imageRect.top - stageRect.top + 6, 12, maxTop);
-      details.style.top = `${top}px`;
-      return;
+  function toggleFocus() {
+    // Animate the change of image bounds, never the grid or the surrounding
+    // document. The two layout reads occur only on an explicit mode change.
+    const before = zoom === 1 && !previewImage.hidden &&
+      !matchMedia('(prefers-reduced-motion: reduce)').matches && previewImage.getBoundingClientRect();
+    focusTween?.cancel();
+    focusMode = !focusMode;
+    shell.classList.toggle('focus', focusMode);
+    const button = $('focus');
+    button.setAttribute('aria-pressed', String(focusMode));
+    ui.icon(button, focusMode ? 'exit' : 'focus');
+    button.title = focusMode ? t('退出专注模式','Exit focus mode') : ui.t('Focus mode');
+    button.setAttribute('aria-label', button.title);
+    if (!focusMode) thumbElements.get(currentWorkId)?.scrollIntoView({block:'nearest'});
+    $('help').open = false;
+    if (before?.width) {
+      const after = previewImage.getBoundingClientRect();
+      if (after.width) {
+        const dx = before.x - after.x + (before.width - after.width) / 2;
+        const dy = before.y - after.y + (before.height - after.height) / 2;
+        focusTween = previewImage.animate([
+          { transform: `translate(${dx}px,${dy}px) scale(${before.width / after.width})` },
+          { transform: 'none' }
+        ], { duration: 220, easing: 'cubic-bezier(.2,.7,.2,1)' });
+      }
     }
-
-    details.dataset.placement = 'bottom';
-    const maxWidth = Math.max(180, stageRect.width - 96);
-    const width = Math.min(560, maxWidth, Math.max(260, imageRect.width));
-    details.style.width = `${width}px`;
-    const sideMargin = Math.min(48, Math.max(8, (stageRect.width - width) / 2));
-    const centeredLeft = imageRect.left - stageRect.left + (imageRect.width - width) / 2;
-    details.style.left = `${clamp(centeredLeft, sideMargin, stageRect.width - width - sideMargin)}px`;
-
-    const height = details.offsetHeight;
-    const belowTop = imageRect.bottom - stageRect.top + 12;
-    const fitsBelow = belowTop + height <= stageRect.height - 44;
-    details.dataset.overlay = fitsBelow ? 'false' : 'true';
-    const overlayTop = imageRect.bottom - stageRect.top - height - 12;
-    details.style.top = `${fitsBelow ? belowTop : clamp(overlayTop, 12, Math.max(12, stageRect.height - height - 44))}px`;
   }
 
   function onKeyDown(event) {
     const target = event.composedPath?.()[0] || event.target;
+    if (target?.id === 'ppw-resizer' && event.key.startsWith('Arrow')) return;
     if (!workspaceVisible || !isWorkbenchRoute() || event.defaultPrevented
       || event.isComposing || event.metaKey || event.ctrlKey || event.altKey
       || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName) || target?.isContentEditable
-      || window.PixivPlusDownload?.isDialogOpen?.() || window.PixivPlusDownloadPanel?.isDialogOpen?.()) return;
+      || ui?.isDialogOpen?.()) return;
     const key = event.key.toLowerCase();
+    if (event.repeat && ['b', 'd', ' ', 'enter'].includes(key)) return;
     if (['BUTTON', 'A', 'SUMMARY'].includes(target?.tagName) && (event.code === 'Space' || event.key === 'Enter')) return;
-    if (key === 'j') { event.preventDefault(); moveWork(1); }
+    if (key === '/' && !focusMode) { event.preventDefault(); search.focus(); search.select(); }
+    else if (key === '?' && !focusMode) { event.preventDefault(); $('help').open = !$('help').open; }
+    else if (key === 'j') { event.preventDefault(); moveWork(1); }
     else if (key === 'k') { event.preventDefault(); moveWork(-1); }
     else if (event.key === 'ArrowLeft') { event.preventDefault(); showPage(currentPage - 1); }
     else if (event.key === 'ArrowRight') { event.preventDefault(); showPage(currentPage + 1); }
-    else if (key === 'd' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    else if (key === 'd') {
       event.preventDefault();
-      if (event.shiftKey && currentInfo) window.PixivPlusDownload.downloadAllWork(currentInfo);
+      if (event.shiftKey && currentInfo) downloadAction('downloadAllWork', currentInfo);
       else downloadCurrentPage();
-    } else if (key === 'b' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    } else if (key === 'b') {
       event.preventDefault();
       bookmarkCurrentWork();
     } else if (event.code === 'Space') {
       event.preventDefault();
-      focusMode = !focusMode;
-      shell.classList.toggle('focus', focusMode);
+      toggleFocus();
     } else if (event.key === 'Escape') {
-      if (batchMode) setBatchMode(false);
-      else if (focusMode) { focusMode = false; shell.classList.remove('focus'); }
+      if (!batchMode && window.PixivPlusDownloadPanel?.closeQueue?.()) return;
+      if ($('help').open || tags.open) $('help').open = tags.open = false;
+      else if (batchMode) setBatchMode(false);
+      else if (focusMode) toggleFocus();
     } else if (event.key === 'Enter') {
       event.preventDefault();
       openCurrentWork();
@@ -1301,6 +1577,9 @@
     clearTimeout(autoPreloadTimer);
     autoPreloadTimer = null;
     preloadController?.abort();
+    for (const [id, value] of originalStates) {
+      if (value.state === 'queued' || value.state === 'loading') setOriginalState(id, { state: 'paused', progress: 0 });
+    }
     nextPrefetchCancel?.();
     nextPrefetchCancel = null;
     nextPrefetchController?.abort();
@@ -1312,6 +1591,7 @@
     if (document.hidden) {
       if (hiddenSince === null) hiddenSince = Date.now();
       backgroundIdleTimer = setTimeout(() => {
+        cancelPreview();
         stopBackgroundLoading();
         window.PixivPlusAPI.pruneCaches();
       }, Math.max(0, BACKGROUND_IDLE_MS - (Date.now() - hiddenSince)));
@@ -1319,13 +1599,14 @@
       hiddenSince = null;
       window.PixivPlusAPI.pruneCaches();
       window.PixivPlusOriginalCache.prune();
+      if (workspaceVisible && currentInfo && originalMode && !previewController && previewImage?.hidden && !loading?.hidden) showPage(currentPage);
       scheduleAutoOriginalPreload();
       if (currentWorkId) prefetchNext();
     }
   }
 
   function scheduleAutoOriginalPreload() {
-    if ((!preloadOriginalsByDefault && !manualPreloadRequested) || !canLoadInBackground() || store.size === 0) return;
+    if (!originalMode || !canLoadInBackground() || store.size === 0) return;
     if (preloadRun || autoPreloadTimer !== null) return;
     if (!store.all().some(record => !preloadedOriginalWorkIds.has(record.id) && !failedOriginalWorkIds.has(record.id))) return;
     autoPreloadTimer = setTimeout(() => {
@@ -1340,27 +1621,31 @@
     return window.PixivPlusOriginalCache.get(url, { signal, onProgress });
   }
 
+  function pauseOriginals(state = 'paused') {
+    originalMode = false;
+    const waiting = previewController && previewImage?.hidden;
+    cancelPreview();
+    if (waiting && workspaceVisible) showPage(currentPage);
+    stopBackgroundLoading();
+    updatePreloadButton(0, 0, state);
+  }
+
   function updatePreloadButton(done, total, state = 'loading') {
-    if (!loadOriginalsButton) return;
-    loadOriginalsButton.classList.toggle('loading', state === 'loading');
-    loadOriginalsButton.classList.toggle('active', state === 'ready');
-    loadOriginalsButton.disabled = state === 'loading';
-    loadOriginalsButton.querySelector('span').textContent = state === 'ready' ? '✓' : '◉';
-    const label = loadOriginalsButton.querySelector('.label');
-    if (state === 'loading') {
-      label.textContent = t('workbenchOriginalsProgress', 'Originals {done}/{total}')
-        .replace('{done}', String(done)).replace('{total}', String(total));
-    } else if (state === 'ready') {
-      const count = store.all().filter(record => originalStates.get(record.id)?.state === 'cached').length;
-      loadOriginalsButton.classList.toggle('active', count > 0);
-      loadOriginalsButton.querySelector('span').textContent = count > 0 ? '✓' : '◉';
-      label.textContent = t('workbenchOriginalsCached', 'Cached {done}/{total}')
-        .replace('{done}', String(count)).replace('{total}', String(store.size));
-    } else if (state === 'paused') {
-      label.textContent = t('workbenchOriginalsPaused', 'Original preload paused');
-    } else {
-      label.textContent = t('workbenchLoadOriginals', 'Load page originals');
-    }
+    const button = loadOriginalsButton;
+    if (!button) return;
+    const running = state === 'loading', paused = state === 'paused';
+    const ready = state === 'ready' && cachedCount > 0;
+    button.classList.toggle('loading', running);
+    button.classList.toggle('active', ready);
+    const icon = running ? 'pause' : paused ? 'play' : ready ? 'check' : 'layers';
+    if (button.dataset.i !== icon) ui.icon(button, icon);
+    const label = running ? t('暂停预载 ', 'Pause ') + done + '/' + total
+      : paused ? t('继续预载', 'Resume preload')
+      : ready ? t('已缓存 ', 'Cached ') + cachedCount + '/' + store.size
+      : ui.t('Load originals');
+    button.querySelector('.label').textContent = label;
+    button.title = running || paused ? label : t('预载每件作品的首张原图', 'Preload the first original of each work');
+    button.setAttribute('aria-label', label);
   }
 
   function preloadCurrentPageOriginals(manual) {
@@ -1369,13 +1654,12 @@
       clearTimeout(autoPreloadTimer);
       autoPreloadTimer = null;
       originalMode = true;
-      manualPreloadRequested = true;
       failedOriginalWorkIds.clear();
       for (const id of preloadedOriginalWorkIds) {
         if (!window.PixivPlusOriginalCache.has(originalStates.get(id)?.url)) preloadedOriginalWorkIds.delete(id);
       }
     }
-    if (!canLoadInBackground() || (!preloadOriginalsByDefault && !manualPreloadRequested)) return Promise.resolve();
+    if (!canLoadInBackground() || !originalMode) return Promise.resolve();
     const records = store.all().filter(record => (
       !preloadedOriginalWorkIds.has(record.id) && !failedOriginalWorkIds.has(record.id)
     ));
@@ -1392,6 +1676,7 @@
     let finished = 0;
     let failed = 0;
     const controller = new AbortController();
+    const startedOn = feedKey;
     preloadController = controller;
     const { signal } = controller;
     updatePreloadButton(0, total, 'loading');
@@ -1407,21 +1692,15 @@
             const originalUrl = info.pageUrls?.[0]?.original || info.urls?.original || '';
             if (!originalUrl) throw new Error('ORIGINAL_URL_MISSING');
             setOriginalState(record.id, { url: originalUrl });
-            await preloadOriginalImage(originalUrl, signal, value => setOriginalState(record.id, {
+            const loaded = await preloadOriginalImage(originalUrl, signal, value => setOriginalState(record.id, {
               state: 'loading', progress: value.total > 0 ? Math.min(99, value.received / value.total * 100) : null
             }));
             if (signal.aborted || !canLoadInBackground()) return;
             preloadedOriginalWorkIds.add(record.id);
             setOriginalState(record.id, { state: window.PixivPlusOriginalCache.has(originalUrl) ? 'cached' : 'released', progress: 100 });
-            const updated = store.update(record.id, {
-              title: info.title,
-              artist: info.artist,
-              thumbUrl: info.urls.small || info.urls.regular || record.thumbUrl,
-              pageCount: info.pageCount,
-              isUgoira: info.isUgoira,
-              loaded: true
-            });
-            updateThumbnail(updated);
+            if (currentWorkId === record.id && currentInfo && currentPage === 0 && !previewController &&
+                previewImage.dataset.originalUrl !== originalUrl) showPage(0, loaded);
+            applyDetails(record, info);
           } catch (preloadError) {
             if (signal.aborted || preloadError.name === 'AbortError') return;
             failed++;
@@ -1440,6 +1719,10 @@
     })().finally(() => {
       preloadRun = null;
       preloadController = null;
+      if (startedOn !== feedKey || !originalMode) {
+        scheduleAutoOriginalPreload();
+        return;
+      }
       if (signal.aborted || !canLoadInBackground()) {
         for (const record of records) {
           if (['queued', 'loading'].includes(originalStates.get(record.id)?.state)) setOriginalState(record.id, { state: 'paused', progress: 0 });
@@ -1452,14 +1735,15 @@
       }
       updatePreloadButton(finished, total, failed === total ? 'idle' : 'ready');
       if (currentInfo && originalMode) {
-        const url = currentInfo.pageUrls[currentPage]?.original || currentInfo.urls.original;
-        if (url && previewImage.dataset.originalUrl !== url) showPage(currentPage);
+        const url = currentInfo.pageUrls[currentPage]?.original;
+        const cached = url && window.PixivPlusOriginalCache.peek(url);
+        if (cached && previewImage.dataset.originalUrl !== url) showPage(currentPage, cached);
       }
       const message = failed
-        ? t('workbenchOriginalsPartial', '{count} originals could not be loaded').replace('{count}', String(failed))
-        : t('workbenchPreloadComplete', 'Original preload finished');
+        ? t('有 {count} 张原图加载失败', '{count} originals could not be loaded').replace('{count}', String(failed))
+        : t('原图预载完成', 'Original preload finished');
       showToast(message);
-      if (preloadOriginalsByDefault || manualPreloadRequested) scheduleAutoOriginalPreload();
+      if (originalMode) scheduleAutoOriginalPreload();
     });
     return preloadRun;
   }
@@ -1470,8 +1754,7 @@
     nextPrefetchCancel = null;
     nextPrefetchController = null;
     if (!canLoadInBackground()) return;
-    const index = store.indexOf(currentWorkId);
-    const next = store.all()[index + 1];
+    const next = adjacentWork(1);
     if (!next || next.loaded) return;
     const controller = new AbortController();
     nextPrefetchController = controller;
@@ -1480,12 +1763,7 @@
       if (!canLoadInBackground() || controller.signal.aborted) return;
       return getWorkInfoCached(next.id, controller.signal).then(info => {
         if (!canLoadInBackground() || controller.signal.aborted) return;
-        const updated = store.update(next.id, {
-          title: info.title, artist: info.artist,
-          thumbUrl: info.urls.small || info.urls.regular || next.thumbUrl,
-          pageCount: info.pageCount, isUgoira: info.isUgoira, loaded: true
-        });
-        updateThumbnail(updated);
+        applyDetails(next, info);
       }).catch(() => {}).finally(() => {
         if (nextPrefetchController === controller) nextPrefetchController = null;
       });
@@ -1499,11 +1777,11 @@
     }
   }
 
-  function updateCounts() {
+  function updateCounts(filtered) {
     if (!shadow) return;
-    const unread = store.all().filter(record => !seenWorkIds.has(record.id)).length;
-    shadow.getElementById('ppw-count').textContent = `${unread} / ${store.size}`;
-    shadow.getElementById('ppw-summary').textContent = t('workbenchSummary', '{count} artworks · {unread} unread')
+    const unread = unreadCount;
+    if (filtered != null || (!search.value && $('filter').value === 'all')) $('count').textContent = String(filtered ?? store.size);
+    $('summary').textContent = t('共 {count} 件 · {unread} 件未读', '{count} artworks · {unread} unread')
       .replace('{count}', String(store.size)).replace('{unread}', String(unread));
   }
 
@@ -1514,46 +1792,72 @@
     return unread;
   }
 
-  function replaceSeenWorkIds(value) {
+  function replaceSeenWorkIds() {
     seenWorkIds.clear();
-    if (!Array.isArray(value)) return;
-    for (const id of value) {
+    for (const list of seenLists.values()) for (const id of list) {
       const normalized = String(id || '');
       if (normalized) seenWorkIds.add(normalized);
     }
     for (const id of pendingSeenIds) seenWorkIds.add(id);
   }
 
+  function syncSeenChanges({ oldValue = [], newValue }) {
+    // A normal write only appends IDs. Skip a full rebuild of markers on
+    // every local save. A reset or a replacement still reconciles all rows.
+    if (!Array.isArray(oldValue) || !Array.isArray(newValue) ||
+        oldValue.length > newValue.length || !oldValue.every((id, i) => newValue[i] === id)) {
+      return true;
+    }
+    let changed = false;
+    for (let i = oldValue.length; i < newValue.length; i++) {
+      const id = String(newValue[i]);
+      if (!id || seenWorkIds.has(id)) continue;
+      seenWorkIds.add(id);
+      if (!store.get(id)) continue;
+      unreadCount--;
+      thumbElements.get(id)?.querySelector('.ppw-unread')?.remove();
+      changed = true;
+    }
+    if (!changed) return;
+    if ($('filter').value === 'unread') applyFilter();
+    else updateCounts();
+  }
+
   function markWorkSeen(id) {
     const normalized = String(id || '');
     if (!normalized || seenWorkIds.has(normalized)) return;
     seenWorkIds.add(normalized);
+    unreadCount--;
     pendingSeenIds.add(normalized);
+    thumbElements.get(normalized)?.querySelector('.ppw-unread')?.remove();
+    updateCounts();
     chrome.runtime.sendMessage({ type: 'markWorkSeen', workId: normalized }, response => {
       pendingSeenIds.delete(normalized);
       if (chrome.runtime.lastError || !response?.ok) {
-        seenWorkIds.delete(normalized);
+        replaceSeenWorkIds();
         syncSeenState();
-        showToast(t('workbenchReadSaveFailed', 'Could not save read state; please retry'));
+        showToast(t('已读状态保存失败，请重试', 'Could not save read state; please retry'));
       }
     });
   }
 
   function syncSeenState() {
     if (!shadow) return;
+    unreadCount = 0;
     for (const record of store.all()) {
+      if (!seenWorkIds.has(record.id)) unreadCount++;
       const button = thumbElements.get(record.id);
-      if (!button) continue;
+      if (!button?.firstChild) continue;
       const marker = button.querySelector('.ppw-unread');
       if (seenWorkIds.has(record.id)) marker?.remove();
       else if (!marker) button.insertBefore(createUnreadMarker(), button.querySelector('.ppw-check'));
     }
     updateCounts();
-    if (shadow.getElementById('ppw-filter').value === 'unread') applyFilter();
+    if ($('filter').value === 'unread') applyFilter();
   }
 
   function showToast(message) {
-    const toast = shadow.getElementById('ppw-toast');
+    const toast = $('toast');
     toast.textContent = message;
     toast.hidden = false;
     clearTimeout(showToast.timer);
@@ -1565,8 +1869,8 @@
   }
 
   function findSourceCard(link, workId) {
-    let candidate = link.parentElement || link;
-    let node = candidate;
+    let candidate = null;
+    let node = link.parentElement;
     for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
       const workIds = new Set(
         [...node.querySelectorAll('a[href*="/artworks/"]')]
@@ -1576,7 +1880,7 @@
       if (workIds.size === 1 && workIds.has(workId)) {
         candidate = node;
         if (bookmarkControlIn(node)) break;
-      } else if (workIds.size > 1) {
+      } else {
         break;
       }
     }
@@ -1584,9 +1888,10 @@
   }
 
   function friendlyError(fetchError) {
-    if (fetchError?.message === 'NOT_FOUND') return t('workbenchNotFound', 'This artwork is unavailable');
-    if (fetchError?.message === 'FORBIDDEN') return t('workbenchLoginRequired', 'Log in to Pixiv to view this artwork');
-    return t('workbenchLoadFailed', 'Could not load this artwork');
+    if (fetchError?.message === 'NOT_FOUND') return t('该作品已不可用', 'This artwork is unavailable');
+    if (fetchError?.message === 'FORBIDDEN') return t('请登录 Pixiv 后查看该作品', 'Log in to Pixiv to view this artwork');
+    if (fetchError?.message === 'RATE_LIMITED') return t('请求过于频繁，请稍后重试', 'Too many requests. Try again later.');
+    return t('无法加载该作品', 'Could not load this artwork');
   }
 
   function clamp(value, min, max) {

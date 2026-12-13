@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.6.0 - 2026-12-13
+
+- Show the existing thumbnail immediately and let the first regular image appear while multi-page metadata loads. Keep confirmed read marks, accurate page numbering and explicit labels for preview dimensions.
+- Redesign the bilingual workbench, queue, page picker and settings. Add local search, direct page entry, a shortcut guide, touch navigation, pointer-centered zoom and reduced-motion support.
+- Mount detailed thumbnail content near the viewport. Defer the file picker and queue code until a download action. Combine progress updates once per frame and reuse history cards.
+- Pause and resume original preloading for the current feed without cancelling downloads or changing the automatic preload preference.
+- Split new read marks into small local lists and keep reading the legacy list. Version the packaged background worker URL to prevent an unpacked upgrade from retaining old code.
+- Reuse live rename reservations, recheck filenames at commit and retry from the original stem. Make a batch cancellable during metadata preparation. Retain matching Ugoira filenames on partial retries.
+- Fix filtered selections, stale read counts, IME text commits and empty-feed settings changes. Preserve dimensions after bookmarking and let users retry unsaved template drafts. Both page fields accept full-width digits and Escape. Keep the same host and permission lists.
+- Add packaged performance comparisons and upgrade tests that preserve the profile and extension ID across restarts. See the [measurements](PERFORMANCE.md).
+
+## 2.5.0 - Local candidate included in 2.6.0
+
+- Load the workbench on the following feed, including language-prefixed URLs and same-document navigation. Keep empty and sign-in pages interactive. Discover changed cards on demand and keep artwork order stable.
+- Reuse original bytes and metadata requests across consumers. Give a user selection a second request slot when background metadata stalls, retaining the 500 ms interval and rate-limit cooldown.
+- Bound stream messages, wait for acknowledgements, and use typed-array Base64 where available. Reject truncated responses and mislabeled error documents. Write PNG and JPEG XMP using Blob slices and preserve tag punctuation.
+- Coordinate filename reservations and file commits across tabs. Handle skipped collisions separately from failures, keep Ugoira companions paired, and retry a missing frame file without downloading the archive again.
+- Update only affected queue rows and read markers. Fix multi-page indexing, long Unicode filenames, stale bookmark actions, interrupted writes and cross-view settings updates.
+- Restore the viewer on narrow windows, expose focus mode and keyboard resizing, and release stale images and modal state on navigation.
+- Add reproducible packaging, release verification, isolated Edge checks and a [performance comparison](PERFORMANCE.md). Keep the existing permission and host lists. Allow `www.pixiv.net` access to the bundled scripts needed for same-document navigation.
+
 ## 2.4.0 - 2026-10-09
 
 - Enable native drag-out from the workbench preview at every zoom level. Offer the current page's original URL and escaped image HTML to other windows; cached originals also provide their exact bytes as a file without starting another image request, download job or directory picker.

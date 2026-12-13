@@ -11,7 +11,7 @@ function harness(count = 5) {
   let now = 1000000, timerId = 0;
   const records = Array.from({ length: count }, (_, i) => ({ id: String(i + 1) }));
   const store = {
-    size: count, all: () => records, indexOf: id => records.findIndex(item => item.id === id),
+    size: count, all: () => records, at: index => records[index], indexOf: id => records.findIndex(item => item.id === id),
     update: (id, fields) => Object.assign(records.find(item => item.id === id), fields)
   };
   const context = {
@@ -59,7 +59,7 @@ function harness(count = 5) {
     showToast = message => notices.push(message);
     window.test = {
       image: preloadOriginalImage, run: preloadCurrentPageOriginals,
-      schedule: scheduleAutoOriginalPreload,
+      schedule: scheduleAutoOriginalPreload, pause: pauseOriginals,
       enable() { preloadOriginalsByDefault = true; originalMode = true; },
       addRecord(id) { store.all().push({ id }); store.size = store.all().length; },
       setupPreview(url) {
@@ -73,7 +73,7 @@ function harness(count = 5) {
       stop: stopBackgroundLoading,
       prefetch: prefetchNext,
       setCurrent(id) { currentWorkId = id; },
-      disable() { preloadOriginalsByDefault = false; manualPreloadRequested = false; stopBackgroundLoading(); },
+      disable() { preloadOriginalsByDefault = false; pauseOriginals('idle'); },
       state() { return { completed: [...preloadedOriginalWorkIds], failed: [...failedOriginalWorkIds], running: !!preloadRun }; }
     };
   `;
@@ -113,6 +113,30 @@ test('original transfers release ports and timers on success, error, timeout and
     assert.equal(image.onerror, null);
     assert.equal(h.timers.size, 0);
   }
+});
+
+test('a user pause stops automatic preloads but keeps a shared file download running', async () => {
+  const h = harness(3);
+  h.enable();
+  const automatic = h.run(false);
+  await flush();
+  assert.equal(h.images.length,3);
+  const url = 'https://i.pximg.net/1.jpg';
+  const saving = h.image(url,new AbortController().signal);
+  h.pause();
+  await automatic;
+  assert.equal(h.states.at(-1),'paused');
+  assert.equal(h.images.filter(image=>image.src).length,1);
+  h.images[0].onload();
+  assert.equal((await saving).size,10);
+  h.schedule(); h.tick(1000); await flush();
+  assert.equal(h.images.length,3);
+  const resumed = h.run(true);
+  await flush();
+  assert.equal(h.images.length,5,'resume reuses the independently completed transfer');
+  for (const image of h.images) image.onload?.();
+  await resumed;
+  assert.equal(h.state().completed.length,3);
 });
 
 test('leaving aborts active images; resuming skips completed works and keeps concurrency at three', async () => {

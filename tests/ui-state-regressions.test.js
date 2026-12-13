@@ -6,7 +6,7 @@ const read = name => fs.readFileSync(require.resolve('../' + name), 'utf8');
 
 function settingsView() {
   const callbacks = [];
-  const context = { window: {}, URLSearchParams, location: { pathname: '/settings.html', search: '' },
+  const context = { window: {}, URLSearchParams, location: { pathname: '/popup.html', search: '?view=page' },
     document: { documentElement: {}, body: { classList: { toggle() {} } }, getElementById: () => null },
     chrome: { i18n: { getUILanguage: () => 'en' }, runtime: { sendMessage: (message, callback) => callbacks.push(callback) } } };
   vm.createContext(context); vm.runInContext(read('lib/settings.js'), context);
@@ -59,6 +59,7 @@ function modalFixture() {
   const context = { window: {}, document: { body: { children: [native] }, documentElement: { children: [] } },
     chrome: { i18n: { getUILanguage: () => 'en' } }, MutationObserver: class { observe() {} disconnect() {} } };
   vm.runInNewContext(read('lib/ui.js'), context);
+  vm.runInNewContext(read('lib/download-ui.js'), context);
   return { api: context.window.PixivPlusUI, native, node, onClose: () => { closed++; }, get closed() { return closed; } };
 }
 
@@ -81,18 +82,24 @@ test('closing a dialog before leaving the workbench restores native page interac
 });
 
 test('a failed final file commit re-enables queue removal controls', () => {
-  const nodes = new Map();
-  const node = name => { if (!nodes.has(name)) nodes.set(name,{style:{},classList:{add(){}},dataset:{},disabled:false}); return nodes.get(name); };
-  const item = {dataset:{state:'in_progress'},querySelector:node};
-  const shadow = {getElementById:id=>id==='pp-download-panel' ? node(id) : id==='pp-panel-body' ? {querySelectorAll:()=>[]} : null};
-  const context = {window:{},document:{},crypto:require('node:crypto'),setTimeout:()=>0,clearTimeout(){},
+  const row = {dataset:{},nameLabel:{},statusLabel:{},bar:{style:{}},cancel:{},retry:{},removeButton:{}};
+  const context = {window:{},setTimeout:()=>0,clearTimeout(){},requestAnimationFrame(){},
     chrome:{runtime:{sendMessage:(message,callback)=>callback({ok:true})}}};
-  const hooks = `panelHost={dataset:{},nextElementSibling:null};downloads.set('job',testItem);`;
-  context.testItem = item;
+  const hooks = `panel = {hidden:false}; window.draw = row => {
+    const job = downloads.get('job');
+    row.job = job;
+    renderRow(row,job);
+  };`;
   vm.runInNewContext(read('content/download-panel.js').replace('  window.PixivPlusDownloadPanel = {', hooks+'\n  window.PixivPlusDownloadPanel = {'), context);
-  const update = fields => context.window.PixivPlusDownloadPanel.updateDownload({id:'job',filename:'file.jpg',...fields},shadow);
+  const update = fields => {
+    context.window.PixivPlusDownloadPanel.updateDownload({id:'job',filename:'file.jpg',...fields});
+    context.window.draw(row);
+  };
   update({state:'in_progress',committing:true});
-  assert.equal(node('.pp-dl-remove').disabled, true);
+  assert.equal(row.removeButton.disabled, true);
   update({state:'interrupted',error:'Disk failed'});
-  assert.equal(node('.pp-dl-remove').disabled, false);
+  assert.equal(row.removeButton.disabled, false);
+  assert.equal(row.retry.disabled, false);
+  assert.equal(row.retry.hidden, false);
+  assert.equal(row.statusLabel.textContent, 'Disk failed');
 });

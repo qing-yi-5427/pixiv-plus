@@ -9,6 +9,27 @@
 
 Always push the Git repository update before uploading a Microsoft store update.
 
+## 2.6.0 workbench and download improvements
+
+- [x] Installed the locked dependencies with `npm ci --ignore-scripts`. The dependency audit reported no known vulnerabilities. All 131 Node tests, source and manifest validation, and the generated icon comparison passed.
+- [x] Built `dist/pixiv-plus-2.6.0.zip` with `npm run release:check`. The archive has 16 runtime files, 53,997 bytes compressed and 138,333 bytes unpacked. Verified its CRCs with `unzip -tq`, its contents with the browser suite and its exact bytes with `TZ=Pacific/Honolulu npm run verify:package`. Checked all local archive checksums from 2.0.0 through 2.6.0.
+- [x] Package SHA-256 is `0894283e1f3f9118c886a62d88d764a6450b95c7433da84e5af908d904ba06b7`.
+- [x] Tested the source and packaged extension in temporary Edge 158.0.4370.61 profiles, with English and Simplified Chinese runs for the ZIP. Covered direct and same-document navigation, login and empty states, eight widths from 320 to 1440 px, a 320-work feed, search and filters, rapid selection, keyboard, touch, dark mode and reduced motion.
+- [x] Verified a failed template save and retry, IME composition, pause and resume, cross-tab name collisions, cancellation, partial writes, retry, PNG and JPEG pixels, Ugoira sidecars, and native cross-document drops of cached bytes at fit and 2× zoom. The test used synthetic artwork and an origin-private folder.
+- [x] Upgraded 2.4.0 and 2.5.0 separately in place, retaining each test profile and extension ID. Verified the new service worker, settings, directory, legacy and new read marks, history, first download and restart.
+- [x] Ran the five-round [performance and size comparisons](PERFORMANCE.md). Keep the reference archives and their checksums together when repeating the measurements.
+- [ ] Before publication, verify live Pixiv sign-in and bookmark changes, native folder permission prompts, writes to a chosen OS folder and drag-out to the intended external applications.
+- [ ] Verify the remote default branch and tag, rebuild the store ZIP from the pushed source, and record the Edge Add-ons submission status.
+
+## 2.5.0 local candidate
+
+- [x] Installed the locked development dependencies with `npm ci --ignore-scripts`. Passed 124 Node tests, manifest and locale validation, and ZIP integrity checks.
+- [x] Verified the source extension and the packaged extension in isolated Edge profiles. The packaged suite passed in three fresh profiles and covered direct and same-document navigation, responsive controls, real browser-private writes, cross-tab collisions, retry and drag payloads.
+- [x] Verified `dist/pixiv-plus-2.5.0.zip` with `npm run verify:package`. This release bundles and minifies code and optimizes packaged icons. Compare the complete rebuilt ZIP and checksum against the candidate. The 16 entries are checked by `npm run test:browser -- dist/pixiv-plus-2.5.0.zip`.
+- [x] Confirmed all local 2.0.0 through 2.4.0 archive checksums. Candidate SHA-256 is `9b081ffed34a1d32bf4653f9d71d4fc4f4e220e7e5eff2d7d36abcd1cf28987f`.
+- [ ] Check live Pixiv sign-in, bookmarks, a native directory permission prompt and file drops into intended external applications before store submission.
+- [ ] Follow the release order above for a public release. No push, store upload or publication has been made for this candidate.
+
 ## 2.4.0: native preview drag-out
 
 - [x] Added current-page original URL/HTML drag payloads and cached-byte file payloads without new transfers, queued downloads or directory prompts.

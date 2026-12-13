@@ -6,9 +6,13 @@
 
   let dirHandle = null;
   let dirHandleLoad = null;
-  const pendingDownloads = [];
+  let directoryRevision = 0;
+  let picker = null;
+  const pendingDownloads = new Map(); // FIFO order and constant-time cancellation by job ID
   const activeDownloads = new Map(); // job id -> job
   const reservations = new Map(); // job id -> directory and reserved names
+  const ownersByName = new Map();
+  const sequences = new WeakMap(); // directory -> live rename sequences
   let allocationQueue = Promise.resolve();
   let downloadEpoch = 0;
   const producers = new Set();
@@ -20,270 +24,167 @@
   let queuePaused = false;
   let runningDownloads = 0;
 
-  chrome.storage.local.get({
-    downloadConcurrency: 3,
-    duplicatePolicy: 'skip',
-    multiDownloadDefault: 'ask'
-  }, settings => {
-    maxConcurrentDownloads = Math.max(1, Math.min(6, settings.downloadConcurrency || 3));
-    duplicatePolicy = settings.duplicatePolicy || 'skip';
-    multiDownloadDefault = settings.multiDownloadDefault || 'ask';
-  });
-  chrome.storage.onChanged.addListener(changes => {
-    if (changes.downloadDirectoryResetAt || changes.downloadDirectoryChangedAt) {
-      dirHandleLoad = Promise.resolve(dirHandleLoad).catch(() => null).then(async () => {
-        // Never silently keep an obsolete destination if reloading fails.
-        dirHandle = null;
-        dirHandle = await loadDirHandle();
-        window.PixivPlusDownloadPanel?.setFolderName(dirHandle?.name || 'not selected');
-        return dirHandle;
-      }).catch(() => {
-        window.PixivPlusDownloadPanel?.setFolderName('not selected');
-        return null;
-      });
-    }
-    if (changes.downloadConcurrency) {
-      maxConcurrentDownloads = Math.max(1, Math.min(6, changes.downloadConcurrency.newValue || 3));
+  const contract = globalThis.PixivPlusSettings;
+  const changed = new Set();
+  const downloadKeys = ['downloadConcurrency', 'duplicatePolicy', 'multiDownloadDefault'];
+  function applySetting(key, value) {
+    const normalized = contract.normalize({ [key]: value })[key];
+    if (key === 'downloadConcurrency') {
+      maxConcurrentDownloads = normalized;
       pumpDownloadQueue();
+    } else if (key === 'duplicatePolicy') duplicatePolicy = normalized;
+    else multiDownloadDefault = normalized;
+  }
+  // A cold first click must honor the saved duplicate policy and page mode.
+  const ready = new Promise(resolve => chrome.storage.local.get(downloadKeys, settings => {
+    if (!chrome.runtime.lastError) {
+      for (const key of downloadKeys) if (!changed.has(key)) applySetting(key, settings?.[key]);
     }
-    if (changes.duplicatePolicy) duplicatePolicy = changes.duplicatePolicy.newValue || 'skip';
-    if (changes.multiDownloadDefault) multiDownloadDefault = changes.multiDownloadDefault.newValue || 'ask';
+    resolve();
+  }));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area && area !== 'local') return;
+    if (changes.downloadDirectoryResetAt || changes.downloadDirectoryChangedAt) {
+      invalidateDirectory();
+      if (changes.downloadDirectoryChangedAt) refreshDirectory();
+    }
+    for (const key of downloadKeys) {
+      if (changes[key]) { changed.add(key); applySetting(key, changes[key].newValue); }
+    }
   });
 
-  // --- IndexedDB for directory handle ---
+  async function saveDirHandle(handle) { await window.PixivPlusDirectory.access(handle); }
+  async function loadDirHandle() { return window.PixivPlusDirectory.access(); }
 
-  function openDB() {
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open('pixivplus', 1);
-      req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains('handles')) {
-          req.result.createObjectStore('handles');
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+  function invalidateDirectory() {
+    directoryRevision++;
+    dirHandle = null;
+    dirHandleLoad = null;
+    window.PixivPlusDownloadPanel?.setFolderName('not selected');
   }
 
-  async function saveDirHandle(handle) {
-    const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('handles', 'readwrite');
-      tx.objectStore('handles').put(handle, 'downloadDir');
-      tx.oncomplete = () => { db.close(); resolve(); };
-      tx.onerror = () => { db.close(); reject(tx.error); };
-      tx.onabort = () => { db.close(); reject(tx.error || new Error('Directory storage aborted')); };
+  function refreshDirectory() {
+    const revision = ++directoryRevision;
+    dirHandleLoad = loadDirHandle().catch(() => null).then(handle => {
+      if (revision !== directoryRevision) return null;
+      dirHandle = handle;
+      window.PixivPlusDownloadPanel?.setFolderName(handle?.name || 'not selected');
+      return handle;
     });
+    return dirHandleLoad;
   }
 
-  async function loadDirHandle() {
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction('handles', 'readonly');
-      const req = tx.objectStore('handles').get('downloadDir');
-      req.onsuccess = () => { db.close(); resolve(req.result || null); };
-      req.onerror = () => { db.close(); resolve(null); };
-      tx.onabort = () => { db.close(); resolve(null); };
-    });
-  }
-
-  // Warm the persisted handle before the first click so opening the directory
-  // picker does not spend the short user-activation window on IndexedDB.
-  dirHandleLoad = loadDirHandle().then(handle => {
-    dirHandle = handle;
-    window.PixivPlusDownloadPanel?.setFolderName(handle?.name || 'not selected');
-    return handle;
-  }).catch(() => null);
-
-  // --- Directory handle management ---
+  // Start reading the saved handle as soon as the download module loads.
+  refreshDirectory();
 
   async function getDirHandle(userGesture) {
-    if (!dirHandleLoad) {
-      dirHandleLoad = loadDirHandle().then(handle => {
-        if (!dirHandle) dirHandle = handle;
-        return dirHandle;
-      }).catch(() => null);
-    }
-    await dirHandleLoad;
-
-    if (dirHandle) {
-      const perm = await dirHandle.queryPermission({ mode: 'readwrite' });
-      if (perm === 'granted') return dirHandle;
-      if (userGesture) {
-        const req = await dirHandle.requestPermission({ mode: 'readwrite' });
-        if (req === 'granted') return dirHandle;
+    if (picker) return picker;
+    const loading = dirHandleLoad || refreshDirectory();
+    await loading;
+    if (dirHandleLoad !== loading) throw new Error('Download folder changed; please retry');
+    const handle = dirHandle;
+    if (handle) {
+      const mode = { mode: 'readwrite' };
+      const permission = await handle.queryPermission(mode);
+      if (dirHandle !== handle) throw new Error('Download folder changed; please retry');
+      if (permission === 'granted') return handle;
+      if (userGesture && permission === 'prompt') {
+        const granted = await handle.requestPermission(mode);
+        if (dirHandle !== handle) throw new Error('Download folder changed; please retry');
+        return granted === 'granted' ? handle : null;
       }
     }
-
-    if (!userGesture) return null;
-
-    try {
-      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-      dirHandle = handle;
-      await saveDirHandle(handle);
-      await new Promise((resolve, reject) => chrome.storage.local.set({ downloadDirectoryChangedAt: crypto.randomUUID() }, () => {
-        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve();
-      }));
-      window.PixivPlusDownloadPanel?.setFolderName(handle.name);
-      return handle;
-    } catch (e) {
-      if (e.name !== 'AbortError') {
-        window.PixivPlusDownloadPanel?.showToast(`Folder access failed: ${e.message}`, 'error');
-      }
-      return null;
-    }
+    return userGesture ? chooseDirectory(false) : null;
   }
 
-  async function chooseDirectory() {
-    try {
-      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-      dirHandle = handle;
-      dirHandleLoad = Promise.resolve(handle);
-      await saveDirHandle(handle);
-      await new Promise((resolve, reject) => chrome.storage.local.set({ downloadDirectoryChangedAt: crypto.randomUUID() }, () => {
-        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve();
-      }));
-      window.PixivPlusDownloadPanel?.setFolderName(handle.name);
-      window.PixivPlusDownloadPanel?.showToast(`Download folder: ${handle.name}`, 'success');
-      return handle;
-    } catch (err) {
-      if (err.name !== 'AbortError') {
-        window.PixivPlusDownloadPanel?.showToast(`Could not select folder: ${err.message}`, 'error');
+  function chooseDirectory(announce = true) {
+    if (picker) return picker;
+    picker = (async () => {
+      try {
+        if (!window.showDirectoryPicker) throw new Error('Folder selection unavailable');
+        const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        await saveDirHandle(handle);
+        // Only publish a new destination after the transaction commits.
+        directoryRevision++;
+        dirHandle = handle;
+        dirHandleLoad = Promise.resolve(handle);
+        await window.PixivPlusDirectory.notify('downloadDirectoryChangedAt');
+        window.PixivPlusDownloadPanel?.setFolderName(handle.name);
+        if (announce) window.PixivPlusDownloadPanel?.showToast('Download folder: ' + handle.name, 'success');
+        return handle;
+      } catch (error) {
+        if (error.name !== 'AbortError') {
+          window.PixivPlusDownloadPanel?.showToast('Could not select folder: ' + error.message, 'error');
+        }
+        return null;
       }
-      return null;
-    }
+    })().finally(() => { picker = null; });
+    return picker;
   }
 
   // --- Tag injection into image metadata ---
 
+  // Read only the header. Blob slices share the immutable image data even when
+  // several downloads are being tagged at once. Never trust a MIME type alone.
   async function injectTags(blob, tags) {
-    const tagStr = tags.join(', ');
-    const buf = await blob.arrayBuffer();
-    const view = new Uint8Array(buf);
-
-    if (blob.type === 'image/png' || isPNG(view)) {
-      return injectPNGTags(buf, tagStr);
+    if (!tags?.length || blob.size < 4) return blob;
+    const head = window.PixivPlusOriginalCache?.header?.(blob) || new Uint8Array(await blob.slice(0, 33).arrayBuffer());
+    const png = head.length === 33 && [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]
+      .every((value, i) => head[i] === value);
+    const jpeg = head[0] === 255 && head[1] === 216 && head[2] === 255;
+    if (!jpeg && !png) return blob;
+    const xmp = buildXMP(tags);
+    if (!xmp) return blob;
+    let offset = 33;
+    let segment;
+    if (png) {
+      const data = new TextEncoder().encode('XML:com.adobe.xmp\0\0\0\0\0' + xmp);
+      segment = new Uint8Array(12 + data.length);
+      const view = new DataView(segment.buffer);
+      view.setUint32(0, data.length);
+      view.setUint32(4, 0x69545874); // iTXt
+      segment.set(data, 8);
+      view.setUint32(8 + data.length, crc32(segment.subarray(4, -4)));
+    } else {
+      // Keep a leading JFIF or Exif segment first for older decoders.
+      offset = 2;
+      if (head[3] === 0xe0 || head[3] === 0xe1) {
+        const size = (head[4] << 8) | head[5];
+        if (size < 2 || size + 6 > blob.size) return blob;
+        offset = 4 + size;
+      }
+      const data = new TextEncoder().encode('http://ns.adobe.com/xap/1.0/\0' + xmp);
+      if (data.length + 2 > 0xffff) throw new Error('Too many tags for JPEG metadata');
+      segment = new Uint8Array(4 + data.length);
+      segment.set([255, 225, (data.length + 2) >> 8, (data.length + 2) & 255]);
+      segment.set(data, 4);
     }
-    if (blob.type === 'image/jpeg' || isJPEG(view)) {
-      return injectJPEGXMP(buf, tagStr);
-    }
-    return blob;
+    return new Blob([blob.slice(0, offset), segment, blob.slice(offset)], { type: png ? 'image/png' : 'image/jpeg' });
   }
 
-  function isPNG(v) { return v[0] === 0x89 && v[1] === 0x50; }
-  function isJPEG(v) { return v[0] === 0xFF && v[1] === 0xD8; }
-
+  let crcTable;
   function crc32(data) {
-    let crc = 0xFFFFFFFF;
-    const table = new Int32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let j = 0; j < 8; j++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-      table[i] = c;
+    if (!crcTable) {
+      crcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let j = 0; j < 8; j++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        crcTable[i] = c;
+      }
     }
-    for (let i = 0; i < data.length; i++) {
-      crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
-    }
-    return (crc ^ 0xFFFFFFFF) >>> 0;
+    let crc = 0xffffffff;
+    for (const byte of data) crc = crcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
   }
 
-  function injectPNGTags(buf, tagStr) {
-    // PNG: insert iTXt chunk with XMP after IHDR
-    // This is how Windows reads PNG "Tags" property
-    const xmp = buildXMP(tagStr);
-
-    // iTXt chunk: keyword\0 compression_flag compression_method language_tag\0 translated_keyword\0 text
-    const keyword = new TextEncoder().encode('XML:com.adobe.xmp');
-    const text = new TextEncoder().encode(xmp);
-    // keyword\0 + compression_flag(1) + compression_method(1) + language_tag\0 + translated_keyword\0 + text
-    const chunkData = new Uint8Array(keyword.length + 1 + 1 + 1 + 1 + 1 + text.length);
-    let off = 0;
-    chunkData.set(keyword, off); off += keyword.length;
-    chunkData[off++] = 0; // null terminator for keyword
-    chunkData[off++] = 0; // compression flag (0 = uncompressed)
-    chunkData[off++] = 0; // compression method
-    chunkData[off++] = 0; // null terminator for language tag (empty)
-    chunkData[off++] = 0; // null terminator for translated keyword (empty)
-    chunkData.set(text, off);
-
-    const length = new Uint8Array(4);
-    new DataView(length.buffer).setUint32(0, chunkData.length);
-
-    const type = new TextEncoder().encode('iTXt');
-    const crcData = new Uint8Array(4 + chunkData.length);
-    crcData.set(type, 0);
-    crcData.set(chunkData, 4);
-    const crcVal = new Uint8Array(4);
-    new DataView(crcVal.buffer).setUint32(0, crc32(crcData));
-
-    // Find position after IHDR chunk
-    const ihdrLen = new DataView(buf).getUint32(8);
-    const insertPos = 8 + 4 + 4 + ihdrLen + 4;
-
-    const before = new Uint8Array(buf, 0, insertPos);
-    const after = new Uint8Array(buf, insertPos);
-
-    const result = new Uint8Array(before.length + 4 + 4 + chunkData.length + 4 + after.length);
-    result.set(before, 0);
-    off = before.length;
-    result.set(length, off); off += 4;
-    result.set(type, off); off += 4;
-    result.set(chunkData, off); off += chunkData.length;
-    result.set(crcVal, off); off += 4;
-    result.set(after, off);
-
-    return new Blob([result], { type: 'image/png' });
-  }
-
-  function buildXMP(tagStr) {
-    const tags = tagStr.split(', ');
-    const items = tags.map(t => `      <rdf:li>${escapeXML(t)}</rdf:li>`).join('\n');
-    return [
-      '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>',
-      '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
-      '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"',
-      '         xmlns:dc="http://purl.org/dc/elements/1.1/">',
-      '<rdf:Description rdf:about="">',
-      '  <dc:subject><rdf:Bag>',
-      items,
-      '  </rdf:Bag></dc:subject>',
-      '</rdf:Description>',
-      '</rdf:RDF>',
-      '</x:xmpmeta>',
-      '<?xpacket end="w"?>'
-    ].join('\n');
-  }
-
-  function injectJPEGXMP(buf, tagStr) {
-    // JPEG: insert APP1 XMP segment after SOI marker
-    const xmp = buildXMP(tagStr);
-
-    const xmpBytes = new TextEncoder().encode(xmp);
-    // APP1 marker: FF E1 + 2 bytes length (includes length bytes themselves) + "http://ns.adobe.com/xap/1.0/\0" + xmp
-    const xmpNS = new TextEncoder().encode('http://ns.adobe.com/xap/1.0/\0');
-    const payload = new Uint8Array(xmpNS.length + xmpBytes.length);
-    payload.set(xmpNS, 0);
-    payload.set(xmpBytes, xmpNS.length);
-
-    const segLen = payload.length + 2; // +2 for length field itself
-    const app1 = new Uint8Array(2 + 2 + payload.length);
-    app1[0] = 0xFF; app1[1] = 0xE1; // APP1 marker
-    new DataView(app1.buffer).setUint16(2, segLen);
-    app1.set(payload, 4);
-
-    // Insert after SOI (first 2 bytes: FF D8)
-    const before = new Uint8Array(buf, 0, 2);
-    const after = new Uint8Array(buf, 2);
-    const result = new Uint8Array(2 + app1.length + after.length);
-    result.set(before, 0);
-    result.set(app1, 2);
-    result.set(after, 2 + app1.length);
-
-    return new Blob([result], { type: 'image/jpeg' });
-  }
-
-  function escapeXML(s) {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  function buildXMP(tags) {
+    const items = tags.map(tag => String(tag).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, ''))
+      .filter(Boolean).map(tag => `<rdf:li>${tag.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</rdf:li>`).join('');
+    if (!items) return '';
+    return '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>' +
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"' +
+      ' xmlns:dc="http://purl.org/dc/elements/1.1/"><rdf:Description rdf:about=""><dc:subject><rdf:Bag>' +
+      items + '</rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
   }
 
   // --- Download logic ---
@@ -296,45 +197,93 @@
     const controller = new AbortController();
     const epoch = downloadEpoch;
     producers.add(controller);
+    const panel = window.PixivPlusDownloadPanel;
+    panel?.preparing?.(1);
     try { return await task(controller.signal, epoch); }
     catch (error) {
       if (error.name !== 'AbortError') window.PixivPlusDownloadPanel?.showToast(error.message, 'error');
       return false;
-    } finally { producers.delete(controller); }
+    } finally {
+      producers.delete(controller);
+      panel?.preparing?.(-1);
+    }
   }
 
   async function fileExists(handle, name) {
     try { await handle.getFileHandle(name); return true; }
-    catch (error) { if (error.name === 'NotFoundError') return false; throw error; }
+    catch (error) { if (error.name === 'NotFoundError') return false; if (error.name === 'TypeMismatchError') return true; throw error; }
+  }
+
+  function releaseNames(id, saved = false) {
+    const entry = reservations.get(id);
+    if (!entry) return;
+    for (const name of entry.names) {
+      const owners = ownersByName.get(name);
+      owners.delete(id);
+      if (!owners.size) ownersByName.delete(name);
+    }
+    reservations.delete(id);
+    if (entry.sequence) {
+      const {sequence, number} = entry;
+      if (!saved) sequence.next = Math.min(number, sequence.next);
+      if (!--sequence.users) sequences.get(entry.handle).delete(entry.filename);
+    }
   }
 
   async function namesReserved(handle, names, owner) {
-    for (const [id, reservation] of reservations) {
-      if (id === owner || !names.some(name => reservation.names.includes(name))) continue;
-      if (reservation.handle === handle || await handle.isSameEntry(reservation.handle)) return true;
+    for (const name of names) {
+      const owners = ownersByName.get(name);
+      if (!owners) continue;
+      for (const id of owners) {
+        const other = reservations.get(id)?.handle;
+        if (other && id !== owner && (other === handle || await handle.isSameEntry(other))) return true;
+      }
     }
     return false;
   }
 
   function reserveNames(handle, filename, companion, policy, id, signal, epoch, resume = false) {
-    const result = allocationQueue.catch(() => {}).then(async () => {
+    const result = allocationQueue.then(async () => {
       const dot = filename.lastIndexOf('.');
       const base = dot > 0 ? filename.slice(0, dot) : filename;
       const extension = dot > 0 ? filename.slice(dot) : '';
-      for (let number = 1; number <= 10000; number++) {
+      // Remember a suffix only while this folder has matching live jobs.
+      // A commit still checks its own reserved name against the filesystem
+      // under the cross-tab lock. Never skip the check based on a hint.
+      const previous = reservations.get(id);
+      let sequence;
+      if (policy === 'rename' && !resume) {
+        if (!sequences.has(handle)) sequences.set(handle, new Map());
+        sequence = sequences.get(handle).get(filename) || { users:0, next:1 };
+      }
+      const start = previous?.number || sequence?.next || 1;
+      for (let number = start; number <= 10000; number++) {
         checkCancelled(signal, epoch);
         const stem = number === 1 ? base : base + ' (' + number + ')';
         const main = stem + extension;
         const sidecar = companion ? { ...companion, filename: stem + '.frames.json' } : null;
         const names = [main, ...(sidecar ? [sidecar.filename] : [])];
         const busy = await namesReserved(handle, names, id);
-        const exists = (await Promise.all(names.map(name => fileExists(handle, name)))).some(Boolean);
+        const exists = !busy && policy !== 'overwrite' && !resume &&
+          (await Promise.all(names.map(name => fileExists(handle, name)))).some(Boolean);
         checkCancelled(signal, epoch);
-        if (busy || (exists && policy !== 'overwrite' && !resume)) {
-          if (policy === 'rename' && !resume) continue;
-          return null;
+        if (busy || exists) {
+          if (!sequence) return null;
+          if (previous?.number === number) number = Math.max(number, sequence.next - 1);
+          continue;
         }
-        reservations.set(id, { handle, names });
+        if (previous?.number === number) return { filename: main, companion: sidecar };
+        releaseNames(id, true);
+        if (sequence) {
+          sequences.get(handle).set(filename, sequence);
+          sequence.users++;
+          if (sequence.next >= start) sequence.next = number + 1;
+        }
+        reservations.set(id, { handle, names, filename, number, sequence });
+        for (const name of names) {
+          if (!ownersByName.has(name)) ownersByName.set(name, new Set());
+          ownersByName.get(name).add(id);
+        }
         return { filename: main, companion: sidecar };
       }
       throw new Error('Could not allocate a unique filename');
@@ -355,21 +304,22 @@
       checkCancelled(options.signal, epoch);
       if (!handle) { panel?.showToast('Choose a download folder before downloading', 'warning'); return false; }
       const allocated = await reserveNames(handle, filename, options.companion, policy, id, options.signal, epoch, Boolean(options.resumeFiles?.length));
+      checkCancelled(options.signal, epoch);
       if (!allocated) { panel?.showToast('File exists or is already queued: ' + filename, 'warning'); return false; }
       const job = {
         id, url, requestedFilename: filename, ...allocated, tags, meta: meta || {},
         dirHandle: handle, duplicatePolicy: policy, controller, epoch,
-        completedFiles: options.resumeFiles || [], cancelled: false
+        completedFiles: options.resumeFiles || []
       };
-      pendingDownloads.push(job);
       panel.updateDownload({
         id, filename: job.filename, state: 'queued', bytesReceived: 0, totalBytes: 0,
         speed: 'Queued', url, ...job.meta
       });
+      pendingDownloads.set(job.id, job);
       pumpDownloadQueue();
       return true;
     } catch (error) {
-      reservations.delete(id);
+      releaseNames(id);
       if (error.name !== 'AbortError') panel?.showToast(error.message, 'error');
       return false;
     }
@@ -377,14 +327,14 @@
 
   function pumpDownloadQueue() {
     if (queuePaused) return;
-    while (runningDownloads < maxConcurrentDownloads && pendingDownloads.length > 0) {
-      const job = pendingDownloads.shift();
-      if (job.cancelled) continue;
+    while (runningDownloads < maxConcurrentDownloads && pendingDownloads.size) {
+      const job = pendingDownloads.values().next().value;
+      pendingDownloads.delete(job.id);
       runningDownloads++;
       activeDownloads.set(job.id, job);
       runDownload(job).finally(() => {
         activeDownloads.delete(job.id);
-        reservations.delete(job.id);
+        releaseNames(job.id, job.saved);
         runningDownloads--;
         pumpDownloadQueue();
       });
@@ -397,35 +347,51 @@
     const update = fields => panel.updateDownload({ id: job.id, filename: job.filename, ...fields });
     update({ state: 'in_progress', bytesReceived: 0, totalBytes: 0, speed: 'Connecting...', url, ...meta });
     try {
-      const blob = await fetchImageStream(url, controller.signal, progress => {
-        update({ state: 'in_progress', bytesReceived: progress.received, totalBytes: progress.total, speed: progress.speed, url });
-      });
-      checkCancelled(controller.signal, job.epoch);
-      const embedTags = await new Promise((resolve, reject) => chrome.storage.local.get({ embedTags: true }, settings => {
-        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve(settings.embedTags);
-      }));
-      checkCancelled(controller.signal, job.epoch);
-      const output = embedTags && tags?.length ? await injectTags(blob, tags) : blob;
+      let output = null;
+      // A partial Ugoira retry only needs the timing file. Verify the existing
+      // archive in writeFiles, even if the original has expired from memory.
+      if (!job.completedFiles.some(file => file.name === job.filename)) {
+        const blob = await fetchImageStream(url, controller.signal, progress => {
+          update({ state: 'in_progress', bytesReceived: progress.received, totalBytes: progress.total, speed: progress.speed, url });
+        });
+        checkCancelled(controller.signal, job.epoch);
+        output = blob;
+        if (tags?.length) {
+          const embedTags = await new Promise((resolve, reject) => chrome.storage.local.get({ embedTags: true }, settings => {
+            if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+            else resolve(settings.embedTags === true);
+          }));
+          checkCancelled(controller.signal, job.epoch);
+          if (embedTags) output = await injectTags(blob, tags);
+        }
+      }
       checkCancelled(controller.signal, job.epoch);
       const commit = async () => {
         const allocated = await reserveNames(handle, job.completedFiles.length ? job.filename : job.requestedFilename,
           job.companion, job.duplicatePolicy, job.id, controller.signal, job.epoch, job.completedFiles.length > 0);
-        if (!allocated) throw new Error('File exists; nothing was overwritten');
+        if (!allocated) {
+          if (job.duplicatePolicy !== 'skip' || job.completedFiles.length) throw new Error('File exists; nothing was overwritten');
+          // Another tab saved this file while our transfer was in progress.
+          panel.showToast('File exists or is already queued: ' + job.filename, 'warning');
+          return false;
+        }
         Object.assign(job, allocated);
         const files = [{ name: job.filename, blob: output }];
         if (job.companion) files.push({ name: job.companion.filename, blob: new Blob([job.companion.text], { type: 'application/json' }) });
         update({ state: 'in_progress', speed: 'Saving...' });
         await writeFiles(handle, files, job);
+        return true;
       };
-      if (typeof navigator !== 'undefined' && navigator.locks) {
-        await navigator.locks.request('pixivplus-file-commit', { signal: controller.signal }, commit);
-      } else await commit();
-      update({ state: 'complete' });
+      const written = typeof navigator !== 'undefined' && navigator.locks
+        ? await navigator.locks.request('pixivplus-file-commit', { signal: controller.signal }, commit)
+        : await commit();
+      job.saved = written;
+      update({ state: written ? 'complete' : 'skipped' });
       failedDownloads.delete(job.id);
     } catch (error) {
       // Once close() starts, commit is not cancellable. Partial failures retain
       // fingerprints, allowing retry without overwriting changed files.
-      if (!job.committing && (controller.signal.aborted || error.name === 'AbortError')) {
+      if (!job.committing && (controller.signal.aborted || job.epoch !== downloadEpoch)) {
         update({ state: 'cancelled' });
       } else {
         failedDownloads.set(job.id, { ...job, controller: null, committing: false });
@@ -440,43 +406,42 @@
     return window.PixivPlusOriginalCache.get(url, { signal, onProgress });
   }
 
-  async function downloadWork(workId) {
+  function downloadWork(workId, knownInfo, forceAll = false) {
     return produce(async (signal, epoch) => {
-      const handle = await getDirHandle(true);
-      if (!handle) return false;
+      const info = knownInfo || await window.PixivPlusAPI.getWorkInfo(workId, { signal, priority: 'foreground' });
       checkCancelled(signal, epoch);
-      const info = await window.PixivPlusAPI.getWorkInfo(workId, { signal, priority: 'foreground' });
-      checkCancelled(signal, epoch);
-      if (info.isUgoira) return downloadUgoiraWork(info, handle, signal, epoch);
-      if (info.pageCount > 1 && multiDownloadDefault === 'ask') {
+      if (!forceAll && !info.isUgoira && info.pageCount > 1 && multiDownloadDefault === 'ask') {
         showMultiImageSelector(info);
         return true;
       }
-      return queuePages(info, info.pageUrls.map((_, index) => index), handle, signal, epoch);
+      const handle = await getDirHandle(true);
+      if (!handle) return false;
+      checkCancelled(signal, epoch);
+      return queueArtwork(info, handle, signal, epoch);
     });
   }
 
+  function queueArtwork(info, handle, signal, epoch) {
+    if (info.isUgoira) return downloadUgoiraWork(info, handle, signal, epoch);
+    return queuePages(info, info.pageUrls.keys(), handle, signal, epoch);
+  }
+
   async function queuePages(info, indices, handle, signal, epoch = downloadEpoch) {
+    let missing = 0;
     for (const index of indices) {
       checkCancelled(signal, epoch);
       const url = info.pageUrls[index]?.original;
-      if (!url) continue;
+      if (!url) { missing++; continue; }
       await downloadFile(url, window.PixivPlusAPI.generateFilename(info, index), info.tags, {
         thumbUrl: info.pageUrls[index]?.regular || info.urls.small || info.urls.regular || '',
         title: info.title, artist: info.artist, workId: info.id, pageIndex: index
       }, { dirHandle: handle, signal, epoch });
     }
+    if (missing) window.PixivPlusDownloadPanel.showToast('Unavailable originals: ' + missing, 'warning');
   }
 
-  async function downloadAllWork(info) {
-    if (!info) return;
-    return produce(async (signal, epoch) => {
-      const handle = await getDirHandle(true);
-      if (!handle) return false;
-      checkCancelled(signal, epoch);
-      if (info.isUgoira) return downloadUgoiraWork(info, handle, signal, epoch);
-      return queuePages(info, info.pageUrls.map((_, index) => index), handle, signal, epoch);
-    });
+  function downloadAllWork(info) {
+    if (info) return downloadWork(info.id, info, true);
   }
 
   async function downloadWorks(workIds) {
@@ -490,8 +455,7 @@
         try {
           const info = await window.PixivPlusAPI.getWorkInfo(id, { signal });
           checkCancelled(signal, epoch);
-          if (info.isUgoira) await downloadUgoiraWork(info, handle, signal, epoch);
-          else await queuePages(info, info.pageUrls.map((_, index) => index), handle, signal, epoch);
+          await queueArtwork(info, handle, signal, epoch);
         } catch (error) {
           checkCancelled(signal, epoch);
           window.PixivPlusDownloadPanel.showToast(error.message, 'error');
@@ -548,6 +512,9 @@
       for (const entry of staged) {
         await entry.stream.close();
         entry.closed = true;
+        // Only a pair can require a partial retry. A successful single-file
+        // close is final even when reading the file's attributes would fail.
+        if (files.length === 1) continue;
         const saved = await entry.fileHandle.getFile();
         job.completedFiles.push({ name: entry.name, size: saved.size, lastModified: saved.lastModified });
       }
@@ -565,47 +532,12 @@
     }
   }
 
-  // --- Popup messages (getDirInfo, resetDir) ---
-
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg.type === 'getDirInfo') {
-      (async () => {
-        try {
-          await dirHandleLoad;
-          const permission = dirHandle ? await dirHandle.queryPermission({ mode: 'readwrite' }) : null;
-          sendResponse({ name: dirHandle?.name || null, permission });
-        } catch {
-          sendResponse({ error: 'Directory information unavailable' });
-        }
-      })();
-      return true;
-    }
-    if (msg.type === 'resetDir') {
-      openDB().then(db => {
-        const tx = db.transaction('handles', 'readwrite');
-        tx.objectStore('handles').delete('downloadDir');
-        tx.oncomplete = () => {
-          db.close();
-          dirHandle = null;
-          dirHandleLoad = Promise.resolve(null);
-          window.PixivPlusDownloadPanel?.setFolderName('not selected');
-          chrome.storage.local.set({ downloadDirectoryResetAt: Date.now() }, () => {
-            const error = chrome.runtime.lastError;
-            sendResponse(error ? { error: error.message } : { ok: true });
-          });
-        };
-        tx.onabort = () => { db.close(); sendResponse({ error: 'Directory reset failed' }); };
-      }).catch(() => sendResponse({ error: 'Directory storage unavailable' }));
-      return true;
-    }
-  });
-
   // --- Multi-image selector ---
 
   let selectorHost = null;
   let selectorClose = null;
 
-  function showMultiImageSelector(info, preparedHandle = undefined) {
+  function showMultiImageSelector(info) {
     selectorClose?.();
     if (!selectorHost) createSelectorPanel();
     const shadow = selectorHost.shadowRoot;
@@ -613,18 +545,22 @@
     const title = shadow.getElementById('pp-selector-title');
     const container = shadow.getElementById('pp-selector-container');
 
-    title.textContent = `${info.artist} - ${info.title} (${info.pageCount} pages)`;
+    title.textContent = `${info.artist} - ${info.title} (${info.pageCount} ${window.PixivPlusUI.t('pages')})`;
     grid.innerHTML = '';
     const checkboxes = [];
-    const sizes = new Array(info.pageUrls.length).fill(0);
+    const sizes = info.pageUrls.map(page => window.PixivPlusOriginalCache?.sizeOf(page.original) || 0);
+    const unknown = info.pageUrls.map((_, index) => index).filter(i => !sizes[i] && info.pageUrls[i].original);
+    const submit = shadow.getElementById('pp-btn-download-selected');
+    const requestId = crypto.randomUUID();
+    let closed = false, estimating = false, submitting = false;
     let lastSelected = -1;
 
     const updateSummary = () => {
       const selected = checkboxes.filter(c => c.checked).map(c => Number.parseInt(c.dataset.index, 10));
       const bytes = selected.reduce((sum, index) => sum + (sizes[index] || 0), 0);
-      const sizeLabel = bytes > 0 ? ` · ~${formatBytes(bytes)}` : '';
+      const sizeLabel = bytes > 0 ? ` · ${selected.every(i => sizes[i]) ? '~' : '≥'}${formatBytes(bytes)}` : '';
       shadow.getElementById('pp-selector-summary').textContent = (window.PixivPlusUI?.t('Selected') || 'Selected') + ` ${selected.length}/${checkboxes.length}${sizeLabel}`;
-      shadow.getElementById('pp-btn-download-selected').disabled = selected.length === 0;
+      submit.disabled = submitting || selected.length === 0;
     };
 
     for (let i = 0; i < info.pageUrls.length; i++) {
@@ -633,36 +569,45 @@
       item.className = 'pp-selector-item';
       const img = document.createElement('img');
       img.className = 'pp-selector-thumb';
-      img.src = pageUrl.regular || pageUrl.original;
+      img.alt = '';
       img.loading = 'lazy';
+      img.decoding = 'async';
+      if (pageUrl.regular || pageUrl.original) img.src = pageUrl.regular || pageUrl.original;
       const check = document.createElement('input');
       check.type = 'checkbox';
       check.className = 'pp-selector-check';
-      check.checked = true;
+      check.disabled = !pageUrl.original;
+      check.checked = !check.disabled;
       check.dataset.index = i;
       check.setAttribute('aria-label', `P${i + 1}`);
       checkboxes.push(check);
       const label = document.createElement('span');
       label.className = 'pp-selector-page-num';
-      const ext = pageUrl.original.match(/\.([a-z0-9]+)$/i)?.[1]?.toUpperCase() || '';
+      const ext = (pageUrl.original || '').match(/\.([a-z0-9]+)(?:[?#]|$)/i)?.[1]?.toUpperCase() || '—';
       label.textContent = `P${i + 1} · ${ext}`;
       const detail = document.createElement('span');
       detail.className = 'pp-selector-detail';
-      img.addEventListener('load', () => {
-        detail.textContent = `${img.naturalWidth}×${img.naturalHeight}`;
+      if (!pageUrl.original) detail.textContent = window.PixivPlusUI.t('Unavailable');
+      else if (pageUrl.size) detail.textContent = pageUrl.size;
+      else img.addEventListener('load', () => {
+        const preview = pageUrl.regular ? window.PixivPlusUI.t('Preview') + ' ' : '';
+        detail.textContent = preview + img.naturalWidth + '×' + img.naturalHeight;
       });
       item.appendChild(img);
       item.appendChild(check);
       item.appendChild(label);
       item.appendChild(detail);
       item.addEventListener('click', (e) => {
+        if (check.disabled || submitting) return;
         if (e.shiftKey && lastSelected >= 0) {
           const from = Math.min(lastSelected, i);
           const to = Math.max(lastSelected, i);
           // Native checkbox activation has already toggled checked before
           // this bubbling handler; clicking the tile has not.
           const value = e.target === check ? check.checked : !check.checked;
-          for (let index = from; index <= to; index++) checkboxes[index].checked = value;
+          for (let index = from; index <= to; index++) {
+            if (!checkboxes[index].disabled) checkboxes[index].checked = value;
+          }
         } else if (e.target !== check) {
           check.checked = !check.checked;
         }
@@ -673,29 +618,52 @@
       grid.appendChild(item);
     }
 
-    shadow.getElementById('pp-btn-select-all').onclick = () => { checkboxes.forEach(c => c.checked = true); updateSummary(); };
-    shadow.getElementById('pp-btn-select-first').onclick = () => { checkboxes.forEach((c, index) => c.checked = index === 0); updateSummary(); };
-    shadow.getElementById('pp-btn-invert').onclick = () => { checkboxes.forEach(c => c.checked = !c.checked); updateSummary(); };
-    shadow.getElementById('pp-btn-deselect-all').onclick = () => { checkboxes.forEach(c => c.checked = false); updateSummary(); };
-    shadow.getElementById('pp-btn-download-selected').onclick = () => produce(async (signal, epoch) => {
-      const selected = checkboxes.filter(c => c.checked).map(c => parseInt(c.dataset.index));
+    const select = predicate => {
+      checkboxes.forEach((box, i) => { box.checked = !box.disabled && predicate(box, i); });
+      lastSelected = -1;
+      updateSummary();
+    };
+    shadow.getElementById('pp-btn-select-all').onclick = () => select(() => true);
+    shadow.getElementById('pp-btn-select-first').onclick = () => select((_, i) => i === 0);
+    shadow.getElementById('pp-btn-invert').onclick = () => select(box => !box.checked);
+    shadow.getElementById('pp-btn-deselect-all').onclick = () => select(() => false);
+    submit.onclick = () => produce(async (signal, epoch) => {
+      if (closed || submitting) return;
+      const selected = checkboxes.filter(box => box.checked).map(box => Number(box.dataset.index));
       if (selected.length === 0) return;
-      const handle = preparedHandle === undefined ? await getDirHandle(true) : preparedHandle;
-      if (!handle) return;
-      checkCancelled(signal, epoch);
-      await queuePages(info, selected, handle, signal, epoch);
-      selectorClose?.();
+      submitting = submit.disabled = true;
+      try {
+        const handle = await getDirHandle(true);
+        if (!handle || closed) return;
+        checkCancelled(signal, epoch);
+        selectorClose?.();
+        await queuePages(info, selected, handle, signal, epoch);
+      } finally {
+        submitting = false;
+        if (!closed) updateSummary();
+      }
     });
     shadow.getElementById('pp-btn-cancel').onclick = () => selectorClose?.();
     updateSummary();
-    chrome.runtime.sendMessage({ type: 'estimateSizes', urls: info.pageUrls.map(page => page.original) }, response => {
-      if (response?.sizes) response.sizes.forEach((size, index) => { sizes[index] = size; });
-      updateSummary();
-    });
-    container.classList.add('visible');
+    if (unknown.length) {
+      estimating = true;
+      chrome.runtime.sendMessage({ type: 'estimateSizes', requestId, urls: unknown.map(i => info.pageUrls[i].original) }, response => {
+        estimating = false;
+        if (chrome.runtime.lastError || closed) return;
+        response?.sizes?.forEach((size, index) => { sizes[unknown[index]] = size; });
+        updateSummary();
+      });
+    }
+    container.hidden = false;
     container.setAttribute('aria-labelledby', 'pp-selector-title');
-    window.PixivPlusUI?.localize(shadow);
-    selectorClose = window.PixivPlusUI?.openDialog(container, () => { container.classList.remove('visible'); selectorClose = null; });
+    selectorClose = window.PixivPlusUI.openDialog(container, () => {
+      closed = true;
+      container.hidden = true;
+      selectorClose = null;
+      grid.replaceChildren();
+      for (const button of shadow.querySelectorAll('button')) button.onclick = null;
+      if (estimating) chrome.runtime.sendMessage({ type: 'cancelEstimate', requestId });
+    });
   }
 
   function formatBytes(bytes) {
@@ -708,107 +676,44 @@
     selectorHost.id = 'pp-selector-host';
     selectorHost.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;z-index:2147483646;pointer-events:none;';
     const shadow = selectorHost.attachShadow({ mode: 'open' });
-    const style = document.createElement('style');
-    style.textContent = `
-      #pp-selector-container {
-        position:fixed;top:0;left:0;right:0;bottom:0;
-        display:none;align-items:center;justify-content:center;
-        pointer-events:auto;
-        background:rgba(0,0,0,0.7);
-        backdrop-filter:blur(4px);
-        animation:pp-sel-in 0.2s cubic-bezier(0.16,1,0.3,1);
-      }
-      #pp-selector-container.visible { display:flex; }
-      @keyframes pp-sel-in { from { opacity:0; } to { opacity:1; } }
-
-      .pp-selector-panel {
-        background:#0a0a0c;
-        border-radius:16px;
-        border:1px solid rgba(255,255,255,0.08);
-        box-shadow:0 24px 80px rgba(0,0,0,0.6),0 0 1px rgba(255,255,255,0.1);
-        padding:20px;
-        max-width:80vw;max-height:80vh;
-        display:flex;flex-direction:column;
-        color:#cdd6f4;
-        font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-        animation:pp-sel-panel-in 0.25s cubic-bezier(0.16,1,0.3,1);
-      }
-      @keyframes pp-sel-panel-in {
-        from { opacity:0;transform:scale(0.95) translateY(8px); }
-        to { opacity:1;transform:scale(1) translateY(0); }
-      }
-
-      #pp-selector-title {
-        font-size:14px;margin-bottom:14px;
-        color:#8A8F98;
-        overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60vw;
-      }
-      #pp-selector-summary { color:#EDEDEF;font-size:13px;margin:-6px 0 12px; }
-      .pp-selector-actions { display:flex;gap:8px;margin-bottom:14px; }
-      .pp-selector-actions button {
-        padding:6px 14px;
-        background:transparent;
-        border:1px solid rgba(255,255,255,0.08);
-        color:#8A8F98;border-radius:8px;cursor:pointer;font-size:13px;
-        transition:background 0.15s,color 0.15s;
-      }
-      .pp-selector-actions button:hover {
-        background:rgba(255,255,255,0.08);color:#EDEDEF;
-      }
-      #pp-selector-grid {
-        display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));
-        gap:10px;overflow-y:auto;max-height:55vh;padding:4px;
-      }
-      .pp-selector-item {
-        position:relative;cursor:pointer;border-radius:8px;overflow:hidden;
-        border:2px solid transparent;
-        transition:border-color 0.15s;
-      }
-      .pp-selector-item:has(.pp-selector-check:checked) { border-color:#5E6AD2; }
-      .pp-selector-thumb { width:100%;display:block;border-radius:6px;background:#111114; }
-      .pp-selector-check {
-        position:absolute;top:6px;left:6px;width:18px;height:18px;
-        cursor:pointer;accent-color:#5E6AD2;
-      }
-      .pp-selector-page-num {
-        position:absolute;bottom:6px;right:6px;
-        background:rgba(0,0,0,0.7);color:#8A8F98;
-        font-size:11px;padding:2px 6px;border-radius:4px;
-      }
-      .pp-selector-detail {
-        position:absolute;bottom:6px;left:6px;
-        background:rgba(0,0,0,0.7);color:#8A8F98;
-        font-size:10px;padding:2px 6px;border-radius:4px;
-      }
-      .pp-selector-footer { display:flex;justify-content:flex-end;gap:8px;margin-top:16px; }
-      .pp-selector-footer button {
-        padding:8px 20px;border:none;border-radius:8px;cursor:pointer;
-        font-size:14px;font-weight:500;
-        transition:background 0.15s;
-      }
-      #pp-btn-cancel { background:rgba(255,255,255,0.06);color:#8A8F98; }
-      #pp-btn-cancel:hover { background:rgba(255,255,255,0.1);color:#EDEDEF; }
-      #pp-btn-download-selected { background:#5E6AD2;color:#fff; }
-      #pp-btn-download-selected:hover { background:#4a58b8; }
+    const css = `
+      #pp-selector-title{font-weight:650;font-size:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .pp-selector-actions,.pp-selector-footer{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+      .pp-selector-actions{margin:10px 0;color:var(--blue)}
+      .pp-selector-actions button{color:inherit}
+      .pp-selector-footer{padding-top:12px}
+      #pp-selector-summary{margin-right:auto;color:var(--muted)}
+      .pp-selector-item{border-radius:10px;overflow:hidden;position:relative;cursor:pointer;background:var(--soft);transition:scale .14s ease-out;user-select:none}
+      .pp-selector-item:has(:checked){outline:2px solid var(--blue);outline-offset:2px;background:var(--tint)}
+      .pp-selector-item:has(:disabled){opacity:.45;cursor:default}
+      .pp-selector-item:active{scale:.98}
+      .pp-selector-thumb{display:block;width:100%;aspect-ratio:1;object-fit:cover}
+      .pp-selector-check{position:absolute;top:5px;left:5px;accent-color:#086bdc;width:20px;height:20px;cursor:pointer}
+      .pp-selector-page-num,.pp-selector-detail{display:block;padding:0 8px}
+      .pp-selector-page-num{font-weight:600;margin-top:6px}
+      .pp-selector-detail{color:var(--muted);font-size:12px;margin-bottom:6px}
+      @media(max-width:530px){#pp-selector-summary{width:100%;padding-bottom:6px}.pp-selector-actions button{padding:0 5px;font-size:12px}.pp-selector-footer{justify-content:flex-end}}
     `;
-    shadow.appendChild(style);
+
 
     const container = document.createElement('div');
     container.id = 'pp-selector-container';
+    container.className = 'overlay';
+    container.hidden = true;
     container.innerHTML = `
-      <div class="pp-selector-panel">
+      <div class="dialog">
         <div id="pp-selector-title"></div>
-        <div id="pp-selector-summary"></div>
         <div class="pp-selector-actions">
           <button id="pp-btn-select-all">Select All</button>
           <button id="pp-btn-select-first">First Page</button>
           <button id="pp-btn-invert">Invert</button>
           <button id="pp-btn-deselect-all">Deselect All</button>
         </div>
-        <div id="pp-selector-grid"></div>
+        <div class="wall" id="pp-selector-grid"></div>
         <div class="pp-selector-footer">
+          <span id="pp-selector-summary" role="status"></span>
           <button id="pp-btn-cancel">Cancel</button>
-          <button id="pp-btn-download-selected">Download Selected</button>
+          <button id="pp-btn-download-selected" class="primary" data-i="save">Download Selected</button>
         </div>
       </div>
     `;
@@ -819,26 +724,25 @@
       if (e.target === container) selectorClose?.();
     });
 
+    window.PixivPlusUI.dialogStyle(shadow, css);
+    window.PixivPlusUI.localize(shadow);
     document.body.appendChild(selectorHost);
   }
 
   function cancelDownload(id) {
-    const index = pendingDownloads.findIndex(job => job.id === id);
-    if (index >= 0) {
-      const [job] = pendingDownloads.splice(index, 1);
-      job.controller.abort();
-      reservations.delete(job.id);
+    const job = pendingDownloads.get(id) || activeDownloads.get(id);
+    if (!job || job.committing) return;
+    job.controller.abort();
+    if (pendingDownloads.delete(id)) {
+      releaseNames(job.id);
       window.PixivPlusDownloadPanel.updateDownload({ id: job.id, filename: job.filename, state: 'cancelled' });
-      return;
     }
-    const job = activeDownloads.get(id);
-    if (job && !job.committing) job.controller.abort();
   }
 
   function cancelAllDownloads() {
     downloadEpoch++;
     for (const controller of producers) controller.abort();
-    for (const job of [...pendingDownloads]) cancelDownload(job.id);
+    for (const id of pendingDownloads.keys()) cancelDownload(id);
     for (const job of activeDownloads.values()) if (!job.committing) job.controller.abort();
     selectorClose?.();
   }
@@ -852,11 +756,12 @@
   async function retryDownload(id) {
     const job = failedDownloads.get(id);
     if (!job || retryingDownloads.has(id) || activeDownloads.has(id)
-      || pendingDownloads.some(pending => pending.id === id)) return false;
+      || pendingDownloads.has(id)) return false;
     retryingDownloads.add(id);
     failedDownloads.delete(id);
     try {
-      const accepted = await downloadFile(job.url, job.filename, job.tags, job.meta, {
+      const filename = job.completedFiles.length ? job.filename : job.requestedFilename;
+      const accepted = await downloadFile(job.url, filename, job.tags, job.meta, {
         id, dirHandle: job.dirHandle, duplicatePolicy: job.duplicatePolicy,
         companion: job.companion, resumeFiles: job.completedFiles
       });
@@ -866,7 +771,7 @@
   }
 
   window.PixivPlusDownload = {
-    isDialogOpen: () => Boolean(selectorHost?.shadowRoot?.getElementById('pp-selector-container')?.classList.contains('visible')),
+    ready,
     downloadFile,
     downloadWork,
     cancelDownload,
@@ -875,6 +780,8 @@
     retryDownload,
     downloadAllWork,
     downloadWorks,
-    chooseDirectory
+    chooseDirectory,
+    invalidateDirectory,
+    forgetDownload(id) { failedDownloads.delete(id); }
   };
 })();

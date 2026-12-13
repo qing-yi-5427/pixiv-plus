@@ -51,6 +51,7 @@ function loadApi(fetchImpl, settings = {}, csrfToken = '', overrides = {}) {
     ...overrides
   };
   vm.createContext(context);
+  vm.runInContext(fs.readFileSync(require.resolve('../lib/settings.js'), 'utf8'), context);
   vm.runInContext(apiSource, context);
   return context.window.PixivPlusAPI;
 }
@@ -94,8 +95,8 @@ test('multi-page works use the authoritative pages endpoint', async () => {
       return response({
         error: false,
         body: [
-          { urls: { original: 'https://i.pximg.net/42_p0.png', regular: 'https://i.pximg.net/42_p0_master1200.jpg' } },
-          { urls: { original: 'https://i.pximg.net/42_p1.jpg', regular: 'https://i.pximg.net/42_p1_master1200.jpg' } }
+          { width: -1, height: 2, urls: { original: 'https://i.pximg.net/42_p0.png', regular: 'https://i.pximg.net/42_p0_master1200.jpg' } },
+          { width: '4500', height: 3000, urls: { original: 'https://i.pximg.net/42_p1.jpg', regular: 'https://i.pximg.net/42_p1_master1200.jpg' } }
         ]
       });
     }
@@ -112,6 +113,8 @@ test('multi-page works use the authoritative pages endpoint', async () => {
   const result = await api.getWorkInfo('42');
   assert.deepEqual(calls, ['/ajax/illust/42', '/ajax/illust/42/pages']);
   assert.equal(result.pageUrls.length, 2);
+  assert.equal(result.pageUrls[0].size, '');
+  assert.equal(result.pageUrls[1].size, '4500×3000');
   assert.equal(result.pageUrls[1].original, 'https://i.pximg.net/42_p1.jpg');
   assert.equal(result.pageUrls[1].regular, 'https://i.pximg.net/42_p1_master1200.jpg');
 });
@@ -284,14 +287,17 @@ test('artwork cache uses least-recently-used eviction at 200 entries', async () 
   assert.equal(calls, 202);
 });
 
-test('user metadata is bounded to 100 entries', async () => {
-  let calls = 0;
-  const api = loadApi(async () => { calls++; return response({ body: { name: 'Artist' } }); });
-  for (let id = 1; id <= 101; id++) await api.getUserInfo(id);
-  await api.getUserInfo(101);
-  assert.equal(calls, 101);
-  await api.getUserInfo(1);
-  assert.equal(calls, 102);
+test('the cached work supplies artist details with no second user lookup', async () => {
+  const calls = [];
+  const api = loadApi(async url => {
+    calls.push(url);
+    return response({body:workBody({userName:'青山', userId:7})});
+  });
+  const info = await api.getWorkInfo('42');
+  assert.equal(info.artist, '青山');
+  assert.equal(info.userId, '7');
+  assert.equal((await api.getWorkInfo(42)).artist, '青山');
+  assert.deepEqual(calls, ['/ajax/illust/42']);
 });
 
 test('aborted queued preload never starts a request or poisons the queue', async () => {
@@ -360,4 +366,123 @@ test('cancelling an in-flight metadata request propagates the signal to fetch', 
   assert.equal(receivedSignal.aborted, true);
   await rejected;
   assert.equal((await api.getWorkInfo('2')).id, '42');
+});
+
+test('concurrent metadata consumers share the same fetch and can independently leave', async () => {
+  let finish, upstream, count = 0;
+  const api = loadApi(async (_url, {signal}) => {
+    count++; upstream = signal;
+    await new Promise(resolve => { finish = resolve; });
+    return response({body:workBody()});
+  });
+  const c = new AbortController();
+  const preload = api.getWorkInfo('42', {signal:c.signal});
+  await new Promise(setImmediate);
+  const visible = api.getWorkInfo(42, {priority:'foreground'});
+  c.abort();
+  await assert.rejects(preload, {name:'AbortError'});
+  assert.equal(upstream.aborted, false);
+  finish();
+  assert.equal((await visible).id, '42');
+  assert.equal(count, 1);
+});
+
+test('failed shared metadata can be retried without duplicate concurrent requests', async () => {
+  let count = 0;
+  const api = loadApi(async () => ++count === 1 ? response({},403) : response({body:workBody()}));
+  const results = await Promise.allSettled([api.getWorkInfo(42), api.getWorkInfo('42')]);
+  assert.deepEqual(results.map(result => result.reason.message), ['FORBIDDEN', 'FORBIDDEN']);
+  assert.equal((await api.getWorkInfo(42)).title, 'Work');
+  assert.equal(count, 2);
+});
+
+test('missing pages do not renumber the other originals, and bookmarks skip page enumeration', async () => {
+  const calls = [];
+  const api = loadApi(async url => {
+    calls.push(url);
+    return response({body:url.endsWith('/pages') ? [{urls:{original:'1.png'}}, null, {urls:{original:'3.JPG?t=2'}}]
+      : workBody({pageCount:'3',bookmarkData:{id:'12'}})});
+  });
+  const work = await api.getWorkInfo(42);
+  assert.equal(work.pageUrls.length, 3);
+  assert.equal(work.pageUrls[1].original, '');
+  assert.equal(api.generateFilename(work, 2), 'Artist-Work-42_p2.jpg');
+  const status = await api.getWorkInfo(42,{fresh:true,bookmarkOnly:true});
+  assert.equal(status.bookmarkId, '12');
+  assert.equal(calls.length, 3);
+  assert.equal(await api.getWorkInfo(42),work);
+});
+
+test('a user selection can overtake a stalled preload while preserving the 500 ms start interval', async () => {
+  const calls = [];
+  let now = 1000, unblock;
+  const api = loadApi(async url => {
+    calls.push([url, now]);
+    if (url.endsWith('/1')) await new Promise(resolve => { unblock = resolve; });
+    return response({body:workBody({id:url.split('/').pop()})});
+  }, {}, '', {
+    Date: { now: () => now },
+    setTimeout(callback, ms) { if (ms !== 30000) { now += ms; callback(); } return 1; },
+    clearTimeout() {}
+  });
+  const slow = api.getWorkInfo(1);
+  await new Promise(setImmediate);
+  const queued = api.getWorkInfo(2);
+  const visible = api.getWorkInfo(2, {priority:'foreground'});
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [['/ajax/illust/1',1000],['/ajax/illust/2',1500]]);
+  assert.equal(await visible, await queued);
+  unblock();
+  assert.equal((await slow).id,'1');
+});
+
+test('a late preload cannot replace a newer forced refresh in the cache', async () => {
+  let calls = 0, unblock;
+  const api = loadApi(async () => {
+    const first = !calls++;
+    if (first) await new Promise(resolve => { unblock = resolve; });
+    return response({body:workBody({title:first ? 'old' : 'new'})});
+  });
+  const slow = api.getWorkInfo(42);
+  await new Promise(setImmediate);
+  const fresh = await api.getWorkInfo(42, {priority:'foreground',fresh:true});
+  unblock();
+  assert.equal((await slow).title,'old');
+  assert.equal(fresh.title,'new');
+  assert.equal(await api.getWorkInfo(42),fresh);
+});
+
+test('a rate-limited retry reports the final status through the same error mapping', async () => {
+  for (const [status, message] of [[401,'FORBIDDEN'],[403,'FORBIDDEN'],[404,'NOT_FOUND'],[429,'RATE_LIMITED']]) {
+    let calls = 0;
+    const api = loadApi(async () => response({}, calls++ === 0 ? 429 : status));
+    await assert.rejects(api.getWorkInfo('81'), new RegExp(message));
+    assert.equal(calls,2);
+  }
+});
+
+test('an early first-page preview is shared but a departed viewer never receives it', async () => {
+  let resolveDetail, resolvePages;
+  const detail = new Promise(resolve => {resolveDetail = resolve;});
+  const pages = new Promise(resolve => {resolvePages = resolve;});
+  const calls = [], previews = [];
+  const api = loadApi(url => {
+    calls.push(url);
+    return url.endsWith('/pages') ? pages : detail;
+  });
+  const regular = 'https://i.pximg.net/42_p0_master1200.jpg';
+  const controller = new AbortController();
+  const former = api.getWorkInfo('42', {signal: controller.signal, onPreview: () => previews.push('stale')});
+  const current = api.getWorkInfo('42', {onPreview: url => previews.push(url)});
+  controller.abort();
+  await assert.rejects(former, {name:'AbortError'});
+  resolveDetail(response({error:false,body:workBody({pageCount:2,urls:{regular}})}));
+  await new Promise(setImmediate);
+  assert.deepEqual(previews, [regular]);
+  const late = api.getWorkInfo('42',{onPreview:url => previews.push(url)});
+  assert.deepEqual(previews,[regular,regular]);
+  resolvePages(response({error:false,body:[{urls:{regular}},{urls:{original:'second'}}]}));
+  assert.equal((await current).pageUrls[1].original,'second');
+  assert.equal((await late).pageUrls[1].original,'second');
+  assert.equal(calls.length,2);
 });

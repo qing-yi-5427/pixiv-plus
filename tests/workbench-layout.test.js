@@ -8,51 +8,41 @@ const source = fs.readFileSync(
   'utf8'
 );
 
-test('workbench constrains the grid row so the feed scrolls and preview stays visible', () => {
-  assert.match(source, /\.ppw-body \{[^}]*overflow:hidden[^}]*grid-template-rows:minmax\(0,1fr\)/);
-  assert.match(source, /\.ppw-browser \{[^}]*min-height:0[^}]*overflow:hidden/);
-  assert.match(source, /\.ppw-feed \{[^}]*overflow:auto/);
-  assert.match(source, /\.ppw-stage \{[^}]*min-height:0/);
+test('workbench scrolls the feed independently of the artwork stage', () => {
+  assert.match(source, /\.ppw-body\s*\{[^}]*grid-template-rows:minmax\(0,1fr\)/);
+  assert.match(source, /\.ppw-feed\s*\{[^}]*overflow:auto/);
+  assert.match(source, /\.ppw-stage\s*\{[^}]*min-height:0/);
 });
 
-test('artwork metadata follows the rendered image without reserving a fixed rail', () => {
-  assert.match(source, /\.ppw-details \{[\s\S]*?position:absolute[\s\S]*?backdrop-filter:blur\(18px\)/);
-  assert.doesNotMatch(source, /\.ppw-shell\[data-image-orientation="portrait"\] \.ppw-stage \{ padding-right:/);
-  assert.match(source, /function positionInfoIsland\(\)/);
-  assert.match(source, /const rightSpace = stageRect\.right - imageRect\.right/);
-  assert.match(source, /details\.dataset\.placement = 'side'/);
-  assert.match(source, /details\.dataset\.placement = 'bottom'/);
-  assert.match(source, /const fitsBelow = belowTop \+ height <= stageRect\.height - 44/);
-  assert.match(source, /className = `ppw-tag\$\{index >= 2 \? ' extra' : ''\}`/);
-  assert.match(source, /\.ppw-shortcuts \{[^}]*padding:0 420px 0 15px/);
+test('metadata and controls stay outside the stage without layout reads during panning', () => {
+  const stage = source.slice(source.indexOf('<div class="ppw-stage"'), source.indexOf('<footer>'));
+  assert.match(stage, /id="ppw-image"/);
+  assert.doesNotMatch(stage, /ppw-facts|ppw-tags|ppw-page-nav|ppw-zoom|ppw-current-title/);
+  for (const fn of ['onPointerMove', 'applyTransform']) {
+    const body = source.split('function ' + fn + '(')[1].split('\n  }')[0];
+    assert.doesNotMatch(body, /getBoundingClientRect|offsetHeight|clientWidth|getComputedStyle/);
+  }
+  assert.match(source, /new ResizeObserver/);
+  assert.match(source, /@keyframes reveal/);
+  assert.match(fs.readFileSync(require.resolve('../lib/ui.js'),'utf8'), /prefers-reduced-motion:reduce/);
 });
 
-test('thumbnail rows keep a square intrinsic size instead of collapsing into the viewport', () => {
-  const feedRule = source.match(/\.ppw-feed \{([^}]*)\}/)?.[1] || '';
-  const thumbnailRule = source.match(/\.ppw-thumb \{([^}]*)\}/)?.[1] || '';
-  const thumbnailImageRule = source.match(/\.ppw-thumb img \{([^}]*)\}/)?.[1] || '';
-  assert.match(feedRule, /display:flex/);
-  assert.match(feedRule, /flex-wrap:wrap/);
-  assert.match(feedRule, /align-content:flex-start/);
-  assert.match(thumbnailRule, /flex:0 0 calc\(50% - 4px\)/);
-  assert.match(thumbnailRule, /aspect-ratio:1\/1/);
-  assert.match(thumbnailRule, /height:auto/);
-  assert.doesNotMatch(thumbnailRule, /content-visibility/);
-  assert.match(source, /\.ppw-shell\[data-density="compact"\] \.ppw-thumb \{[^}]*flex-basis:calc\(33\.333333% - 5\.333334px\)/);
-  assert.match(source, /\.ppw-shell\[data-density="filmstrip"\] \.ppw-thumb \{[^}]*flex-basis:100%/);
-  assert.match(thumbnailImageRule, /width:100%/);
-  assert.match(thumbnailImageRule, /height:auto/);
-  assert.match(thumbnailImageRule, /aspect-ratio:1\/1/);
-  assert.doesNotMatch(thumbnailImageRule, /position:absolute/);
+test('the square keyboard target owns its size even when far-away images are released', () => {
+  assert.match(source, /\.ppw-feed\s*\{[^}]*display:flex[^}]*flex-wrap:wrap[^}]*align-content:flex-start/);
+  assert.match(source, /\.ppw-thumb\s*\{[^}]*flex:0 0 calc\([^}]*var\(--cols\)[^}]*height:auto;aspect-ratio:1/);
+  assert.match(source, /new IntersectionObserver/);
+  assert.match(source, /if \(isIntersecting\) mountThumbnail/);
+  assert.match(source, /target\.replaceChildren\(\)/);
+  assert.match(source, /thumbObserver\.disconnect\(\)/);
 });
 
-test('workbench exposes centered feed pagination without a native-page toggle', () => {
+test('feed pagination keeps a numeric input and native URL navigation', () => {
   assert.match(source, /id="ppw-feed-prev"/);
-  assert.match(source, /id="ppw-feed-page" type="text" inputmode="numeric"/);
+  assert.match(source, /id="ppw-feed-page"[^>]+inputmode="numeric"/);
   assert.match(source, /id="ppw-feed-next"/);
   assert.match(source, /function navigateFeedPage\(page\)[\s\S]*?location\.assign\(url\.href\)/);
   assert.doesNotMatch(source, /ppw-launcher|showOriginalPage|workbenchEnabled|userCollapsed/);
-  assert.match(source, /\.ppw-feed-page-input \{[^}]*padding:0[^}]*text-align:center[^}]*line-height:30px/);
+  assert.match(source, /#ppw-feed-page\s*\{[^}]*text-align:center/);
 });
 
 test('workbench bookmarks through Pixiv AJAX helpers and never opens the legacy form', () => {
@@ -66,7 +56,8 @@ test('workbench bookmarks through Pixiv AJAX helpers and never opens the legacy 
 test('read state persists by artwork id and page counts only loaded unread works', () => {
   assert.match(source, /const SEEN_WORKS_STORAGE_KEY = 'workbenchSeenWorkIds'/);
   assert.match(source, /chrome\.runtime\.sendMessage\(\{ type: 'markWorkSeen', workId: normalized \}/);
-  assert.match(source, /replaceSeenWorkIds\(settings\[SEEN_WORKS_STORAGE_KEY\]\)/);
+  assert.match(source, /for \(const key of PixivPlusSettings.seenBuckets\) seenLists.set/);
+  assert.match(source, /if \(!seenWorkIds\.has\(record\.id\)\) unreadCount\+\+;/);
   assert.match(source, /if \(!seenWorkIds\.has\(record\.id\)\) button\.append\(createUnreadMarker\(\)\)/);
-  assert.match(source, /store\.all\(\)\.filter\(record => !seenWorkIds\.has\(record\.id\)\)\.length/);
+  assert.match(source, /function markWorkSeen[\s\S]*?unreadCount--/);
 });

@@ -14,5 +14,8 @@ test('cancelling folder selection never falls back to a browser download', () =>
   assert.doesNotMatch(source, /function browserDownload/);
   assert.doesNotMatch(source, /\.download\s*=\s*filename/);
   assert.doesNotMatch(source, /browser default/);
-  assert.ok((source.match(/if \(!handle\) return false;/g) || []).length >= 3);
+  assert.match(source, /function downloadWork\([\s\S]+?if \(!handle\) return false;[\s\S]+?return queueArtwork\(/);
+  assert.match(source, /function downloadAllWork\(info\)[\s\S]+?return downloadWork\(info.id, info, true\)/);
+  assert.match(source, /function downloadWorks\([\s\S]+?if \(!handle\) return false;[\s\S]+?await queueArtwork\(/);
+  assert.match(source, /if \(!handle \|\| closed\) return;[\s\S]+?await queuePages\(info, selected/);
 });

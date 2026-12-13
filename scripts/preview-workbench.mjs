@@ -1,19 +1,17 @@
 // Isolated browser QA fixture. Synthetic artworks, in-memory files, no Pixiv account.
+import { landscape, titles } from './preview-art.mjs';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '..');
 const manifest = JSON.parse(readFileSync(resolve(root, 'manifest.json'), 'utf8'));
-const locale = JSON.parse(readFileSync(resolve(root, '_locales/zh_CN/messages.json'), 'utf8'));
-const runtime = new Set(manifest.content_scripts.flatMap(script => script.js));
+const runtime = new Set(manifest.web_accessible_resources.flatMap(group => group.resources));
 const bookmarks = new Map();
-const sample = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="900"><rect width="640" height="900" fill="#c3e1ec"/><circle cx="320" cy="370" r="190" fill="#edf4df"/><path d="M0 800L260 520L480 800Z" fill="#73a5ad"/><text x="320" y="120" text-anchor="middle" font-size="36" fill="#315b65">PixivPlus / QA</text></svg>';
-const artwork = id => ({ id, title: '测试作品 ' + id, userName: '演示作者', userId: '7',
-  pageCount: id === '1' ? 3 : 1, illustType: 0, tags: { tags: Array.from({ length: 9 }, (_, index) => ({ tag: '标签' + (index + 1) })) },
+const artwork = id => ({ id, title: titles[id-1], userName: ['小野 凪','雾岛','Rin · Studio'][id%3], userId: '7',
+  pageCount: id === '1' ? 3 : 1, illustType: 0, tags: { tags: ['风景','オリジナル','海','灯塔','夕暮れ','插画'].map(tag=>({tag})) },
   bookmarkData: bookmarks.has(id) ? { id: bookmarks.get(id) } : null,
   urls: { original: '/sample.svg?id=' + id, regular: '/sample.svg?id=' + id, small: '/sample.svg?id=' + id } });
 const mock = `
-const locale = ${JSON.stringify(locale)};
 const listeners = [], files = new Map();
 let transfers = 0;
 const automatic = new URL(location.href).searchParams.has('preload');
@@ -30,7 +28,7 @@ const store = (patch, cb) => {
   listeners.forEach(fn => fn(changes,'local')); cb?.();
 };
 window.chrome = {
-  i18n: {getUILanguage: () => 'zh-CN', getMessage: key => locale[key]?.message || ''},
+  i18n: {getUILanguage: () => new URL(location.href).searchParams.get('lang') || 'zh-CN'},
   storage: {local: {get: (defaults, cb) => cb(typeof defaults === 'string' ? {[defaults]:getStored()[defaults]} : {...defaults,...getStored(),...(automatic?{workbenchPreloadOriginals:true}:{})}), set:store}, onChanged:{addListener: fn => listeners.push(fn)}},
   runtime: {
     onMessage:{addListener(){}},
@@ -44,9 +42,10 @@ window.chrome = {
     connect: () => {
       let receive, disconnected=false;
       return {onMessage:{addListener:fn=>{receive=fn}},onDisconnect:{addListener(){}},disconnect(){disconnected=true},
-        postMessage(msg){
+        async postMessage(msg){
+          if(msg.type!=='start')return;
           document.title = 'PixivPlus · 隔离测试 · 原图请求 ' + (++transfers);
-          const bytes = ${JSON.stringify(sample)};
+          const bytes = await (await fetch(msg.url)).text();
           for(let step=1;step<=4;step++)setTimeout(()=>{
             if(disconnected)return;
             receive({type:'progress',received:Math.round(bytes.length*step/4),total:bytes.length,speed:'128 KB/s'});
@@ -96,15 +95,17 @@ createServer(async (req, res) => {
       });
       </script></html>`);
   }
+  if (url.pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
   if (url.pathname === '/fixture.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(mock); }
   if (url.pathname === '/sample.svg') {
     res.setHeader('Content-Type', 'image/svg+xml');
-    return res.end(sample);
+    res.setHeader('Cache-Control','public,max-age=120');
+    return res.end(landscape(Number(url.searchParams.get('id')) || 1));
   }
   const detail = url.pathname.match(/^\/ajax\/illust\/(\d+)(\/pages)?$/);
   if (detail) {
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error:false, body: detail[2] ? Array.from({length:3},(_,index)=>({urls:{original:'/sample.svg?page='+index,regular:'/sample.svg?page='+index}})) : artwork(detail[1]) }));
+    return res.end(JSON.stringify({ error:false, body: detail[2] ? Array.from({length:3},(_,index)=>({urls:{original:'/sample.svg?id='+(index+1),regular:'/sample.svg?id='+(index+1)}})) : artwork(detail[1]) }));
   }
   if (url.pathname.startsWith('/ajax/illusts/bookmarks/')) {
     let raw=''; for await (const part of req) raw+=part;
@@ -116,7 +117,7 @@ createServer(async (req, res) => {
   if(runtime.has(file)){res.setHeader('Content-Type','text/javascript');return res.end(readFileSync(resolve(root,file)));}
   if(url.pathname === '/bookmark_new_illust.php') {
     const scripts=['fixture.js',...runtime].map(file=>'<script src="/'+file+'"></script>').join('');
-    const cards=Array.from({length:12},(_,i)=>'<li><a href="/artworks/'+(i+1)+'"><img src="/sample.svg?id='+i+'" alt="测试作品 '+(i+1)+'" width="150"></a></li>').join('');
+    const cards=Array.from({length:12},(_,i)=>'<li><a href="/artworks/'+(i+1)+'"><img src="/sample.svg?id='+(i+1)+'" alt="'+titles[i]+'" width="150"></a></li>').join('');
     res.setHeader('Content-Type','text/html; charset=utf-8');
     return res.end('<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><title>PixivPlus · 隔离测试</title><meta name="csrf-token" content="fixture-token"></head><body><main><a href="#native">原站焦点测试</a><ul>'+cards+'</ul></main>'+scripts+'</body></html>');
   }

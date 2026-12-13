@@ -34,7 +34,7 @@ test('background acknowledges writes only after storage completes and propagates
   };
   vm.createContext(context);
   context.importScripts = () => vm.runInContext(fs.readFileSync(require.resolve('../lib/settings.js'), 'utf8'), context);
-  vm.runInContext(fs.readFileSync(require.resolve('../background/service-worker.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(require.resolve('../background/worker.js'), 'utf8'), context);
   const responses = [];
   listener({type: 'saveSettings', downloadConcurrency: 1}, {}, response => responses.push(response));
   listener({type: 'saveSettings', downloadConcurrency: 4}, {}, response => responses.push(response));
@@ -50,4 +50,31 @@ test('background acknowledges writes only after storage completes and propagates
   context.chrome.runtime.lastError = {message: 'Storage unavailable'};
   writes[1].callback();
   assert.equal(responses[1].error, 'Storage unavailable');
+});
+
+test('file templates treat literal replacement sequences and tag-like titles as text', () => {
+  const work = {id: '12', artist: '{title}', title: '$& {id} {page}', pageCount: 2, pageUrls: [{original: 'https://i.pximg.net/art.AVIF?q=x.png'}]};
+  assert.equal(S.generateFilename(work, 0), '{title}-$& {id} {page}-12_p0.avif');
+  assert.equal(S.generateFilename(work, 0, '{id}{page}'), '12_p0.avif');
+  assert.equal(S.generateFilename(work, 0, null), S.generateFilename(work, 0));
+});
+
+test('long non-ASCII default filenames retain the artwork ID and unique page suffix', () => {
+  const work = { artist:'猫'.repeat(80), title:'雪'.repeat(80), id: '1002003', pageCount: 5, pageUrls: [{original:'a.jpeg'}] };
+  const name = S.generateFilename(work, 0);
+  assert.match(name, /-1002003_p0\.jpeg$/);
+  assert.ok(Buffer.byteLength(name) <= 220);
+  assert.notEqual(S.generateFilename({...work,id:'1002004'},0), name);
+});
+
+test('truncated templates keep ID, page and separators in their chosen positions without duplicate tokens', () => {
+  const work = { artist:'亲'.repeat(83), title:'🖼'.repeat(80), id:'26010358', pageCount:20, pageUrls:[] };
+  for (const template of ['{id}{page}-{title}', '{page} {id} {title} {artist}', '{artist} {id} {title}{page}']) {
+    const name = S.generateFilename(work,12,template);
+    assert.equal(name.split(work.id).length,2);
+    assert.equal(name.split('_p12').length,2);
+    assert.ok(Buffer.byteLength(name) <= 220);
+    assert.equal(name.indexOf('_p12') < name.indexOf(work.id),template.indexOf('{page}') < template.indexOf('{id}'));
+    assert.equal(Buffer.from(name).toString(),name);
+  }
 });

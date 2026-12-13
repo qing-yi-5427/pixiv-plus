@@ -18,19 +18,25 @@ test('the extension loads no legacy hover UI or thumbnail injection', () => {
   }
 });
 
-test('content entry initializes the queue once without scanning native thumbnails', () => {
-  let ready;
+test('loading a feed does not initialize the download queue and two clicks share a single setup', async () => {
   let starts = 0;
-  vm.runInNewContext(read('content/main.js'), {
-    document: {
-      readyState: 'loading',
-      addEventListener(name, fn) { assert.equal(name, 'DOMContentLoaded'); ready = fn; },
-      querySelectorAll() { assert.fail('Native thumbnail scanning must not return'); }
-    },
-    window: { PixivPlusDownloadPanel: { init() { starts++; } } }
-  });
+  const window = { PixivPlusDownload: {}, PixivPlusDownloadPanel: { init() { starts++; } } };
+  vm.runInNewContext(read('content/main.js'), { window });
   assert.equal(starts, 0);
-  ready();
-  ready();
+  const first = window.PixivPlusLoadDownloads();
+  const second = window.PixivPlusLoadDownloads();
+  assert.equal(first, second);
+  assert.equal(await first, window.PixivPlusDownload);
   assert.equal(starts, 1);
+});
+
+test('the download loader recovers from interrupted initialization', async () => {
+  let starts = 0;
+  const window = { PixivPlusDownload: {}, PixivPlusDownloadPanel: { init() {
+    if (!starts++) throw new Error('Interrupted');
+  } } };
+  vm.runInNewContext(read('content/main.js'), { window });
+  await assert.rejects(window.PixivPlusLoadDownloads(), /Interrupted/);
+  assert.equal(await window.PixivPlusLoadDownloads(), window.PixivPlusDownload);
+  assert.equal(starts, 2);
 });

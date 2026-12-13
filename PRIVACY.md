@@ -1,43 +1,43 @@
 # PixivPlus Privacy Policy
 
-Last updated: September 19, 2026
+Last updated December 12, 2026
 
-PixivPlus is a browser extension that improves browsing and downloading artwork on Pixiv. It does not operate an external server and does not sell, share, or transmit user data to the developer or to advertising or analytics providers.
+PixivPlus is a browser extension for browsing artwork on Pixiv and saving selected files. It has no developer-operated server. It does not sell data or send it to the developer, advertisers or analytics providers.
 
-## Data processed locally
+## Information stored on your device
 
-PixivPlus stores the following data locally in the browser:
+- Extension storage holds your layout, filename template and download preferences. It also records when the remembered folder changes.
+- Read history consists of artwork IDs. Starting in 2.6, new IDs go into smaller groups in extension storage. PixivPlus still reads the original list after an upgrade.
+- Download history keeps up to 100 recent entries. An entry can contain an artwork ID, title, artist, page number, thumbnail URL, filename, status, error details and timestamp. Clearing completed tasks from the queue leaves this history intact.
+- Searching the loaded feed uses titles, artist names and artwork IDs already available in the tab. The extension does not save search terms or send them to a search service.
 
-- extension settings, such as workbench layout, filename templates, and download preferences;
-- artwork identifiers used to remember read state;
-- the directory handle selected by the user, where supported by the browser;
-- download history containing artwork titles, artist names, Pixiv artwork identifiers, thumbnail URLs, filenames, states, and timestamps.
+Settings, read history and download history are removed when you clear extension storage or uninstall the extension. Your saved files remain in the folder you chose.
 
-This information remains on the user's device. Settings, read state, and download history use extension storage and are removed when that storage is cleared or the extension is uninstalled. The remembered directory handle uses IndexedDB in the `www.pixiv.net` site context; uninstalling the extension does not promise to clear site data. Use “Forget folder” before uninstalling, or clear Pixiv site data through browser settings to remove that reference. Forgetting a folder is not the same as revoking the browser's site-level file permission; manage that permission in browser settings. Downloaded files are never deleted by these operations.
+## Download folder access
 
-Directory access uses the browser's site-origin File System Access permission model, not an extension-private filesystem sandbox. Grant access only to a dedicated download folder, not a broad personal-data directory. Pixiv site scripts share that origin's storage/permission boundary. The extension does not transmit the selected handle to its developer or third parties.
+The browser grants folder access to the website origin `www.pixiv.net`. The reference to your folder is stored in that site's IndexedDB. Pixiv site scripts share this storage and permission boundary. Choose a dedicated download folder to limit access. The extension does not send the folder reference to its developer or other third parties.
 
-Original-image preloading, previews and downloads share a tab-local in-memory byte cache, capped at 128MB and evicted after 10 minutes without use or earlier under the capacity limit. Reloading or closing the tab discards this cache. Temporary transfer, write and displayed-image data are separate from that cache budget. No additional persistent image database is created; the browser may maintain its own HTTP cache independently.
+“Forget folder” removes the saved reference. Files that are already queued retain their original destination. To revoke file access, manage Pixiv's site permissions in the browser. Uninstalling the extension can leave website data behind. Before uninstalling, use “Forget folder” or clear Pixiv site data to remove the reference.
 
-## Network access
+## Images and network requests
 
-PixivPlus communicates only with `www.pixiv.net` and `i.pximg.net` to retrieve artwork metadata, thumbnails, original image files, animation archives, and to perform user-requested Pixiv actions such as bookmarking. These requests use the user's existing Pixiv session and are subject to Pixiv's own terms and privacy policy.
+PixivPlus uses `www.pixiv.net` and `i.pximg.net` for artwork information, thumbnails, image files and animation archives. It uses your existing Pixiv session for account actions you initiate, such as bookmarking. Pixiv's own terms and privacy policy apply.
 
-## Permissions
+The workbench may retrieve the next artwork's details while you browse. Loading original files for the whole feed is optional and off by default. Enabling it loads the first original of each artwork on the current feed page. Opening download history can request thumbnails. Following a history link opens the artwork on Pixiv.
 
-- `storage` stores settings and download history locally.
-- `declarativeNetRequest` sets the Pixiv Referer header required by Pixiv's image host.
-- Access to `www.pixiv.net` reads artwork metadata and adds the extension interface.
-- Access to `i.pximg.net` retrieves thumbnails and original artwork files selected by the user.
+Preloading, previews and downloads share up to 128 MiB of original file data in memory per tab. This cache evicts entries after 10 minutes without use or earlier to stay within its limit. Browser throttling can delay cleanup. Closing or reloading the tab discards this cache. Temporary data for transfers, writes and displayed images is separate. The extension creates no persistent image database. The browser can maintain its own HTTP cache.
 
-## Remote code and analytics
+## Permissions and packaged code
 
-PixivPlus does not download or execute remote code. It contains no analytics, telemetry, advertising, tracking pixels, or crash-reporting service.
+- `storage` keeps settings, read markers, folder change notifications and download history locally.
+- `declarativeNetRequest` applies the Pixiv Referer header to image and network requests covered by the extension's rule for `i.pximg.net`.
+- Access to `www.pixiv.net` lets the extension read the feed, request artwork details and display its interface.
+- Access to `i.pximg.net` allows PixivPlus to retrieve media.
 
-## Changes
+On other Pixiv pages, only the navigation and folder-message handlers start immediately. The workbench loads when you enter the following feed. The download interface loads on demand. The manifest makes the necessary packaged scripts accessible to `www.pixiv.net` so these transitions work without a page reload. The web-accessible resources contain code only. They do not include your settings, history or downloaded files.
 
-Material changes to this policy will be documented in the repository and reflected in the extension release notes.
+PixivPlus contains no remote code, advertising, analytics, tracking pixels, telemetry or crash-reporting service.
 
-## Contact
+## Changes and contact
 
-Questions and privacy requests can be submitted through the issue tracker at https://github.com/qing-yi-5427/pixiv-plus/issues.
+Material changes to this policy will appear in the repository and release notes. For questions or privacy requests, use the [project issue tracker](https://github.com/qing-yi-5427/pixiv-plus/issues).

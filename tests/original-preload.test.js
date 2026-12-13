@@ -22,5 +22,5 @@ test('automatic original preload preference is exposed and persisted', () => {
   assert.match(popupJs, /toggle\('workbenchPreloadOriginals'/);
   assert.equal(settings.defaults.workbenchPreloadOriginals, false);
   assert.deepEqual(settings.validatePatch({workbenchPreloadOriginals: true}), {workbenchPreloadOriginals: true});
-  assert.match(workbench, /if \(preloadOriginalsByDefault \|\| manualPreloadRequested\) scheduleAutoOriginalPreload\(\)/);
+  assert.match(workbench, /if \(originalMode\) scheduleAutoOriginalPreload\(\)/);
 });

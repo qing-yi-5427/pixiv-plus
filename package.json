@@ -1,11 +1,28 @@
 {
   "name": "pixiv-plus",
-  "version": "2.4.0",
+  "version": "2.6.0",
   "private": true,
   "scripts": {
     "test": "node --test",
     "validate": "node scripts/validate.mjs",
     "build": "node scripts/build.mjs",
-    "release:check": "npm test && npm run validate && npm run build"
+    "verify:package": "node scripts/build.mjs --verify",
+    "release:check": "npm test && npm run validate && node scripts/build.mjs --verify-existing",
+    "benchmark": "node scripts/benchmark.mjs",
+    "test:browser": "node scripts/browser-check.mjs",
+    "test:upgrade": "node scripts/browser-check.mjs --upgrade",
+    "benchmark:compare": "node scripts/benchmark-compare.mjs",
+    "benchmark:browser": "node scripts/benchmark-browser.mjs"
+  },
+  "devDependencies": {
+    "@gfx/zopfli": "1.0.15",
+    "esbuild": "0.28.2",
+    "fflate": "0.8.4",
+    "playwright-core": "1.66.0",
+    "terser": "5.51.4",
+    "upng-js": "2.1.0"
+  },
+  "engines": {
+    "node": ">=22.15"
   }
 }

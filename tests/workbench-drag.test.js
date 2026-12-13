@@ -8,7 +8,7 @@ function harness() {
   let nextId = 0, cached = null;
   const image = { hidden: false, alt: 'Artwork <unsafe "bad"> & "title"',
     src: 'blob:preview', currentSrc: 'blob:preview', dataset: { originalUrl: 'https://i.pximg.net/work_p0.jpg' },
-    closest: () => null, style: {} };
+    closest: () => null, style: {}, classList: { toggle(){}, remove(){} } };
   const captured = new Set();
   const stage = { dataset: {}, closest: () => null, setPointerCapture: id => captured.add(id),
     hasPointerCapture: id => captured.has(id), releasePointerCapture: id => captured.delete(id) };

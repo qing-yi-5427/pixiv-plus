@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const flush = () => new Promise(setImmediate);
-function fixture(maxBytes) {
+function fixture(maxBytes, legacy = false) {
   const ports = [], events = [], timers = new Map();
   let now = 0, id = 0;
   const context = { window: {}, Blob, atob, DOMException, AbortController, crypto: require('node:crypto'),
@@ -11,7 +11,7 @@ function fixture(maxBytes) {
     chrome: { runtime: { connect() {
       let message, disconnect;
       const port = { disconnected: false, onMessage: { addListener(fn) { message = fn; } }, onDisconnect: { addListener(fn) { disconnect = fn; } },
-        postMessage(value) { port.url = value.url; }, disconnect() { port.disconnected = true; disconnect(); },
+        sent: [], postMessage(value) { port.sent.push(value); port.url = value.url; }, disconnect() { port.disconnected = true; disconnect(); },
         progress(received, total) { message({ type: 'progress', received, total }); },
         send(value) { message(value); },
         complete(text = 'original-data') { message({ type: 'chunk', data: btoa(text) }); message({ type: 'done', received: text.length, contentType: 'image/png' }); },
@@ -20,6 +20,7 @@ function fixture(maxBytes) {
     } } }
   };
   let source = fs.readFileSync(require.resolve('../lib/original-cache.js'), 'utf8');
+  if (legacy) source = 'Uint8Array.fromBase64 = undefined;\n' + source;
   if (maxBytes) source = source.replace('128 * 1024 * 1024', String(maxBytes));
   vm.runInNewContext(source, context);
   const api = context.window.PixivPlusOriginalCache;
@@ -82,6 +83,29 @@ test('incomplete transfers are rejected and never reported as cached', async () 
   assert.equal(h.api.has('broken'), false);
 });
 
+test('several acknowledgement windows and an uneven tail reassemble exactly in both decoders', async () => {
+  for (const legacy of [false, true]) {
+    const h = fixture(null, legacy), load = h.api.get('animation');
+    await flush();
+    const port = h.ports[0], request = port.sent[0];
+    assert.equal(request.flowControl, true);
+    const size = 256 * 1024, blocks = [];
+    for (let index = 0; index <= 32; index++) {
+      const bytes = Buffer.alloc(index === 32 ? 29 : size, 223 + index);
+      blocks.push(bytes);
+      port.send({type:'chunk',data:bytes.toString('base64'),ack:(index + 1) % 16 === 0});
+    }
+    const expected = Buffer.concat(blocks);
+    port.send({type:'done',received:expected.length,total:expected.length,contentType:'application/zip'});
+    const blob = await load;
+    assert.equal(blob.type,'application/zip');
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()),expected);
+    assert.deepEqual(port.sent.slice(1).map(m => [m.type,m.requestId,m.received]),
+      [['ack',request.requestId,16*size],['ack',request.requestId,32*size]]);
+    assert.equal(h.timers.size,0);
+  }
+});
+
 test('invalid chunks reject immediately and late messages cannot restart the timer', async () => {
   const h = fixture(); const load = h.api.get('broken');
   const rejection = assert.rejects(load, /Invalid original image chunk/);
@@ -100,4 +124,21 @@ test('throwing progress observers cannot break cached or shared consumers', asyn
   assert.equal(await first, await second);
   assert.equal(await h.api.get('shared', { onProgress: faulty }), await first);
   assert.equal(h.ports.length, 1);
+});
+
+test('a cached header spans arbitrary stream boundaries without keeping the large transfer buffer', async () => {
+  for (const size of [6, 33, 262144]) {
+    const h = fixture(), load = h.api.get('header');
+    await flush();
+    const bytes = Buffer.alloc(size, 91);
+    bytes.set([255,216,255,224,0,16]);
+    for (const part of [bytes.subarray(0,1),bytes.subarray(1,4),bytes.subarray(4)]) {
+      h.ports[0].send({type:'chunk',data:part.toString('base64')});
+    }
+    h.ports[0].send({type:'done',received:size});
+    const blob = await load;
+    assert.deepEqual(Buffer.from(h.api.header(blob)), bytes.subarray(0,33));
+    assert.equal(h.api.header(blob).buffer.byteLength,33);
+    assert.equal(h.api.header(new Blob([bytes])), undefined);
+  }
 });

@@ -32,10 +32,15 @@ addEventListener('storage', event => {
   listeners.forEach(fn => fn(changes, 'local'));
 });
 `;
-const allowed = new Set(['/popup/popup.html', '/popup/settings.html', '/popup/popup.js', '/popup/popup.css', '/lib/settings.js', '/lib/pixiv-api.js']);
+const allowed = new Set(['/popup/popup.html', '/popup/popup.js', '/popup/popup.css', '/lib/settings.js']);
 createServer((req, res) => {
   const pathname = new URL(req.url, 'http://localhost').pathname;
   if (pathname === '/preview-api.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(mock); }
+  if (pathname === '/icons/icon48.png') {
+    res.setHeader('Content-Type','image/png');
+    return res.end(readFileSync(resolve(root,'icons/icon48.png')));
+  }
+  if (pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
   if (!allowed.has(pathname)) { res.writeHead(404); return res.end(); }
   let body = readFileSync(resolve(root, '.' + pathname), 'utf8');
   if (pathname.endsWith('.html')) body = body.replace('<script src="../lib/settings.js">', '<script src="/preview-api.js"></script><script src="../lib/settings.js">');

@@ -55,7 +55,7 @@ function downloads({ paused = true, embedWait = null, realFetch = false } = {}) 
   const hooks = `
     queuePaused = ${paused};
     ${realFetch ? '' : "fetchImageStream = async () => new Blob(['image']);"}
-    window.review = { pendingDownloads, activeDownloads, reservations, producers, runDownload,
+    window.review = { get pendingDownloads() { return [...pendingDownloads.values()]; }, activeDownloads, reservations, producers, runDownload,
       setFetch(fn) { fetchImageStream = fn; },
       setFolder(handle) { dirHandle = handle; dirHandleLoad = Promise.resolve(handle); },
       setLoader(fn) { loadDirHandle = fn; },
@@ -65,6 +65,8 @@ function downloads({ paused = true, embedWait = null, realFetch = false } = {}) 
       setMulti(value) { multiDownloadDefault = value; }
     };
   `;
+  ctx.PixivPlusSettings = require('../lib/settings.js');
+  vm.runInNewContext(read('lib/directory.js'), ctx);
   vm.runInNewContext(read('content/bookmark-download.js').replace('  window.PixivPlusDownload = {', hooks + '\n  window.PixivPlusDownload = {'), ctx);
   return { api: ctx.window.PixivPlusDownload, hooks: ctx.window.review, ctx, updates, toasts, changes };
 }
@@ -148,7 +150,7 @@ test('cancel after network completion prevents writing or overwriting a file', a
   const wait = deferred(), h = downloads({ paused: false, embedWait: wait });
   const original = { size: 99, lastModified: 1 };
   const dir = directory({ 'same.jpg': original });
-  await h.api.downloadFile('url', 'same.jpg', [], {}, { dirHandle: dir, duplicatePolicy: 'overwrite' });
+  await h.api.downloadFile('url', 'same.jpg', ['Example'], {}, { dirHandle: dir, duplicatePolicy: 'overwrite' });
   await flush();
   h.api.cancelAllDownloads(); wait.resolve(); await flush();
   assert.equal(dir.files.get('same.jpg'), original);
@@ -229,6 +231,9 @@ test('artwork-level downloads honor ask/all and folder cancellation starts no jo
   h.api.cancelAllDownloads(); h.hooks.setFolder(null);
   h.ctx.window.showDirectoryPicker = async () => { throw new DOMException('Cancelled', 'AbortError'); };
   assert.equal(await h.api.downloadFile('url', 'new.jpg', [], {}), false);
+  assert.equal(await h.api.downloadWork('1'), false);
+  assert.equal(await h.api.downloadAllWork(await h.ctx.window.PixivPlusAPI.getWorkInfo()),false);
+  assert.equal(await h.api.downloadWorks(['1','2']),false);
   assert.equal(h.hooks.pendingDownloads.length, 0);
 });
 
@@ -266,7 +271,7 @@ function workbench() {
   };
   const hooks = `
     workspaceVisible = true;
-    bookmarkButton = { disabled: false };
+    bookmarkButton = { disabled: false, setAttribute() {} };
     renderInfo = () => actions.push('render');
     showToast = message => actions.push(message);
     nativeBookmarkButton = () => null;
@@ -341,7 +346,7 @@ test('background serializes read/history deltas from multiple tabs', async () =>
     } }
   } };
   vm.createContext(ctx); ctx.importScripts = () => vm.runInContext(read('lib/settings.js'), ctx);
-  vm.runInContext(read('background/service-worker.js'), ctx);
+  vm.runInContext(read('background/worker.js'), ctx);
   const send = message => new Promise(resolve => listener(message, {}, resolve));
   const result = await Promise.all([
     send({ type: 'markWorkSeen', workId: '101' }), send({ type: 'markWorkSeen', workId: '102' }),
@@ -349,6 +354,143 @@ test('background serializes read/history deltas from multiple tabs', async () =>
     send({ type: 'addDownloadHistory', item: { id: 'b', filename: 'b.jpg', state: 'complete' } })
   ]);
   assert.ok(result.every(value => value.ok));
-  assert.deepEqual(state.workbenchSeenWorkIds, ['100', '101', '102']);
+  assert.deepEqual(state.workbenchSeenWorkIds, ['100']);
+  assert.deepEqual(state.pp_seen_0, ['101','102']);
   assert.deepEqual(state.pp_download_history.map(item => item.filename), ['b.jpg', 'a.jpg']);
+});
+
+test('a missing frame timing companion retries offline without fetching the saved ZIP again', async () => {
+  const h = downloads({paused:false}), dir = directory();
+  dir.failClose = 'sample.frames.json';
+  await h.api.downloadFile('zip', 'sample.zip', [], {}, { dirHandle:dir, companion:{ text:'{}' } });
+  await flush(); await flush();
+  const failed = h.updates.at(-1);
+  assert.equal(failed.state, 'interrupted');
+  dir.failClose = null;
+  let transfers = 0;
+  h.hooks.setFetch(async () => { transfers++; throw new Error('offline'); });
+  assert.equal(await h.api.retryDownload(failed.id), true);
+  await flush(); await flush();
+  assert.equal(transfers, 0);
+  assert.equal(h.updates.at(-1).state,'complete');
+  assert.equal(dir.files.get('sample.frames.json').size,2);
+});
+
+test('a failed folder change never silently switches the next download to an unsaved folder', async () => {
+  const h = downloads(), current = directory(), next = directory();
+  h.hooks.setFolder(current);
+  h.ctx.window.showDirectoryPicker = async () => next;
+  h.hooks.setSaver(async () => { throw new Error('Storage unavailable'); });
+  assert.equal(await h.api.chooseDirectory(), null);
+  await h.api.downloadFile('one', 'one.png', [], {});
+  assert.equal(h.hooks.pendingDownloads[0].dirHandle, current);
+});
+
+test('a stale permission result cannot redirect a download into another directory', async () => {
+  const h = downloads(), current=directory(), next=directory(), wait=deferred();
+  current.queryPermission=()=>wait.promise;
+  h.hooks.setFolder(current);
+  const pending=h.api.downloadFile('one','one.png',[],{});
+  await flush();
+  h.hooks.setFolder(next);
+  wait.resolve('granted');
+  assert.equal(await pending,false);
+  assert.equal(h.hooks.pendingDownloads.length,0);
+  assert.match(h.toasts.at(-1),/changed/);
+});
+
+test('removing a failed job releases its retry data and directory reservation', async () => {
+  const h=downloads({paused:false}), dir=directory();
+  h.hooks.setFetch(async()=>{throw new Error('offline');});
+  await h.api.downloadFile('url','one.png',[],{}, {dirHandle:dir});
+  await flush(); await flush();
+  const id=h.updates.at(-1).id;
+  h.api.forgetDownload(id);
+  assert.equal(await h.api.retryDownload(id),false);
+  assert.equal(h.hooks.reservations.size,0);
+  h.api.toggleQueuePaused(true);
+  assert.equal(await h.api.downloadFile('url','one.png',[],{}, {dirHandle:dir}),true);
+});
+
+test('stale bookmark UI never undoes an operation already completed in another tab', async () => {
+  for (const state of [true,false]) {
+    const h=workbench(), artwork={id:'1',isBookmarked:state};
+    h.choose(artwork);
+    let mutations=0;
+    h.ctx.window.PixivPlusAPI.getWorkInfo=async()=>({isBookmarked:!state,bookmarkId:state?'':'B'});
+    h.ctx.window.PixivPlusAPI.bookmarkWork=h.ctx.window.PixivPlusAPI.unbookmarkWork=async()=>{mutations++;};
+    await h.bookmark();
+    assert.equal(mutations,0);
+    assert.equal(artwork.isBookmarked,!state);
+  }
+});
+
+test('cancelling arbitrary queued jobs preserves FIFO and drops every remaining reservation', async () => {
+  const h = downloads(), dir = directory();
+  for (let id = 1; id <= 100; id++) {
+    assert.equal(await h.api.downloadFile('url', id+'.jpg', [], {}, {id:String(id),dirHandle:dir}), true);
+  }
+  h.api.cancelDownload('57');
+  h.api.cancelDownload('1');
+  h.api.cancelDownload('57');
+  assert.deepEqual(Array.from(h.hooks.pendingDownloads, job => Number(job.id)),
+    Array.from({length:99}, (_,i) => i+2).filter(id => id !== 57));
+  h.api.cancelAllDownloads();
+  assert.equal(h.hooks.reservations.size,0);
+  assert.equal(h.hooks.pendingDownloads.length,0);
+  assert.equal(h.updates.filter(row => row.state === 'cancelled').length,100);
+  assert.equal(dir.files.size,0);
+});
+
+test('long same-name batches avoid repeated file probes and reuse a cancelled reservation', async () => {
+  const h = downloads(), dir = directory();
+  const original = dir.getFileHandle;
+  let probes = 0;
+  dir.getFileHandle = function(...args) { probes++; return original.apply(this,args); };
+  const name = n => n === 1 ? 'same.png' : `same (${n}).png`;
+  for (let n=1;n<=100;n++) dir.files.set(name(n), {size:7});
+  const queue = id => h.api.downloadFile('url','same.png',[],{},{id:String(id),dirHandle:dir,duplicatePolicy:'rename'});
+  for (let i=1;i<=300;i++) assert.equal(await queue(i),true);
+  assert.equal(probes,400);
+  assert.equal(h.hooks.pendingDownloads.at(-1).filename, name(400));
+  h.api.cancelDownload('55');
+  assert.equal(await queue(301),true);
+  assert.equal(h.hooks.pendingDownloads.at(-1).filename,name(155));
+  h.api.cancelAllDownloads();
+  dir.files.delete(name(1));
+  assert.equal(await queue(302),true);
+  assert.equal(h.hooks.pendingDownloads.at(-1).filename,name(1));
+  const second = directory();
+  await h.api.downloadFile('url','same.png',[],{},{id:'303',dirHandle:second,duplicatePolicy:'rename'});
+  assert.equal(h.hooks.pendingDownloads.at(-1).filename,name(1));
+});
+
+test('commit checks the reserved number again and protects a file created by another tab', async () => {
+  const h=downloads(), dir=directory();
+  for(const id of ['one','two']) await h.api.downloadFile('url','photo.jpg',[],{}, {id,dirHandle:dir,duplicatePolicy:'rename'});
+  const other = {size:789};
+  dir.files.set('photo.jpg',other);
+  h.api.toggleQueuePaused(false);
+  await flush(); await flush();
+  assert.equal(dir.files.get('photo.jpg'),other);
+  assert.ok(dir.files.has('photo (2).jpg'));
+  assert.ok(dir.files.has('photo (3).jpg'));
+  assert.equal(h.hooks.reservations.size,0);
+});
+
+test('retry allocates from the original stem when the first rename was taken meanwhile', async () => {
+  const h = downloads({ paused: false });
+  const dir = directory({ 'file.jpg': {size: 10} });
+  h.hooks.setFetch(async () => { throw new Error('offline'); });
+  await h.api.downloadFile('url','file.jpg',[],{}, {id:'lost',dirHandle:dir,duplicatePolicy:'rename'});
+  await flush();
+  assert.equal(h.updates.at(-1).filename,'file (2).jpg');
+  assert.equal(h.updates.at(-1).state,'interrupted');
+  dir.files.set('file (2).jpg', {size: 14});
+  h.hooks.setFetch(async () => new Blob(['ok']));
+  assert.equal(await h.api.retryDownload('lost'),true);
+  await flush();
+  assert.equal(h.updates.at(-1).state,'complete');
+  assert.deepEqual([...dir.files.keys()], ['file.jpg','file (2).jpg','file (3).jpg']);
+  assert.equal(dir.files.get('file (2).jpg').size,14);
 });

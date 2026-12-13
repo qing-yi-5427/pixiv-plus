@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_appName__",
-  "version": "2.4.0",
+  "version": "2.6.0",
   "description": "__MSG_appDescription__",
   "short_name": "PixivPlus",
   "default_locale": "en",
@@ -17,29 +17,45 @@
     "*://i.pximg.net/*"
   ],
   "background": {
-    "service_worker": "background/service-worker.js"
+    "service_worker": "background/worker.js"
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; base-uri 'self'"
   },
   "content_scripts": [
     {
-      "matches": ["*://www.pixiv.net/*"],
+      "matches": [
+        "*://www.pixiv.net/bookmark_new_illust.php*",
+        "*://www.pixiv.net/*/bookmark_new_illust.php*"
+      ],
       "js": [
-        "lib/ui.js",
+        "lib/settings.js",
         "lib/workbench-model.js",
         "lib/pixiv-api.js",
         "lib/original-cache.js",
-        "content/download-panel.js",
-        "content/bookmark-download.js",
+        "content/main.js",
+        "lib/ui.js",
         "content/workbench.js",
-        "content/main.js"
+        "content/bootstrap.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://www.pixiv.net/*"
+      ],
+      "exclude_matches": [
+        "*://www.pixiv.net/bookmark_new_illust.php*",
+        "*://www.pixiv.net/*/bookmark_new_illust.php*"
+      ],
+      "js": [
+        "content/bootstrap.js"
       ],
       "run_at": "document_idle"
     }
   ],
   "options_ui": {
-    "page": "popup/settings.html",
+    "page": "popup/popup.html?view=page",
     "open_in_tab": true
   },
   "action": {
@@ -64,5 +80,32 @@
         "path": "rules.json"
       }
     ]
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "matches": [
+        "*://www.pixiv.net/*"
+      ],
+      "resources": [
+        "lib/settings.js",
+        "lib/workbench-model.js",
+        "lib/pixiv-api.js",
+        "lib/original-cache.js",
+        "content/main.js",
+        "lib/ui.js",
+        "content/workbench.js"
+      ]
+    },
+    {
+      "matches": [
+        "*://www.pixiv.net/*"
+      ],
+      "resources": [
+        "lib/directory.js",
+        "lib/download-ui.js",
+        "content/download-panel.js",
+        "content/bookmark-download.js"
+      ]
+    }
+  ]
 }
