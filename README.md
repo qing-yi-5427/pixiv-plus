@@ -13,6 +13,8 @@ PixivPlus 是 Edge 和 Chrome 的 Manifest V3 扩展。在 Pixiv 关注动态页
 
 ## 看图与导航
 
+点击工作台左上角的图标或 PixivPlus 文字，在当前标签页返回 [Pixiv 首页](https://www.pixiv.net/)。窄窗口下点图标即可。
+
 | 操作 | 用法 |
 | --- | --- |
 | 查找 | 按 `/` 或点击搜索框，输入本页已加载的标题、作者名或作品 ID。作者名需等对应作品详情载入。按 Enter 选择首个匹配项，Esc 清空或退出搜索。 |
@@ -71,11 +73,11 @@ PixivPlus 是 Edge 和 Chrome 的 Manifest V3 扩展。在 Pixiv 关注动态页
 | `npm run build -- --preview` | 生成有时间戳的临时 ZIP 和校验文件 |
 | `npm run release:check` | 运行测试和校验，生成版本 ZIP 与 SHA-256。已有同版本包时执行逐字节复核 |
 | `npm run verify:package` | 在内存中重建，核对现有 ZIP 及校验文件 |
-| `npm run test:browser -- dist/pixiv-plus-2.6.0.zip` | 检查 ZIP 文件范围和清单，再运行打包版回归。设置 `PIXIVPLUS_LANG=zh-CN` 可切换为中文测试 |
-| `npm run test:upgrade -- dist/pixiv-plus-2.6.0.zip dist/pixiv-plus-2.4.0.zip` | 临时配置先加载旧版，再在同一目录升级并重启，检查新后台、旧记录、首次下载和目录。省略参数可测试从 2.4.0 到当前源码 |
+| `npm run test:browser -- dist/pixiv-plus-2.6.1.zip` | 检查 ZIP 文件范围和清单，再运行打包版回归。设置 `PIXIVPLUS_LANG=zh-CN` 可切换为中文测试 |
+| `npm run test:upgrade -- dist/pixiv-plus-2.6.1.zip dist/pixiv-plus-2.4.0.zip` | 临时配置先加载旧版，再在同一目录升级并重启，检查新后台、旧记录、首次下载和目录。省略参数可测试从 2.4.0 到当前源码 |
 | `npm run benchmark` | 测量作品发现、队列更新、分块编码、元数据写入等操作 |
 | `npm run benchmark:compare` | 从本地 Git 标签 `v2.4.0` 提取基线，交替运行五轮。也可传入另一个源码目录 |
-| `PIXIVPLUS_BENCH_DISK=1 npm run benchmark:browser` | 在临时 Edge 配置中做五轮 2.5.0 和 2.6.0 ZIP 对照，含重名入队。需要两个本地 ZIP 及其校验文件，可在 `--` 后指定路径 |
+| `PIXIVPLUS_BENCH_DISK=1 npm run benchmark:browser` | 在临时 Edge 配置中做五轮 2.5.0 和当前版本 ZIP 对照，含重名入队。需要两个本地 ZIP 及其校验文件，可在 `--` 后指定路径 |
 
 `node scripts/preview-settings.mjs` 和 `node scripts/preview-workbench.mjs` 提供仅监听本机的模拟页面，可以检查设置、不同画幅和拖放。测试不会操作真实账号或个人下载目录。登录、系统原生授权提示和外部应用接收拖拽需要另行验证。
 

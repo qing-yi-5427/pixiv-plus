@@ -598,7 +598,7 @@ async function layout(page) {
       const missing = [];
       const image = root.getElementById('ppw-image').getBoundingClientRect();
       if (!image.height || !image.width) missing.push('image');
-      for (const node of root.querySelectorAll('button:not(.ppw-thumb),input,select')) {
+      for (const node of root.querySelectorAll('header a,button:not(.ppw-thumb),input,select')) {
         const rect = node.getBoundingClientRect();
         if (!rect.width) continue;
         const x = rect.left + rect.width/2, y = rect.top + rect.height/2;
@@ -975,6 +975,32 @@ async function verifyUpgrade() {
   console.log('Passed '+from+' to '+to+' upgrade, retained settings, legacy and new read marks, history, first-click rename, folder and restart.');
 }
 
+async function homeLink(page) {
+  const url = 'https://www.pixiv.net/';
+  const count = context.pages().length;
+  const home = page.locator('#ppw-home');
+  for (const action of ['wordmark','icon','keyboard']) {
+    await page.setViewportSize({width:action === 'icon' ? 320 : 1320,height:740});
+    if (action !== 'wordmark') await page.goto(feedUrl);
+    await home.waitFor();
+    assert.equal(await home.getAttribute('title'),locale.startsWith('zh') ? '返回 Pixiv 首页' : 'Back to Pixiv home');
+    assert.equal(await home.getAttribute('href'),url);
+    if (action === 'icon') await home.locator('svg').click();
+    else if (action === 'keyboard') {
+      await imageReady(page,'Work 1 - 1');
+      await home.press('Enter');
+    } else {
+      const rect = await home.boundingBox();
+      assert.ok(rect.width > 65);
+      await page.mouse.click(rect.x + rect.width - 12,rect.y + rect.height / 2);
+    }
+    await page.waitForURL(url);
+    assert.equal(context.pages().length,count);
+    assert.equal(await page.locator('#pixivplus-workbench-host').count(),0);
+  }
+  console.log('Home link passed for wordmark, narrow icon and Enter in the current tab');
+}
+
 async function regressions() {
   const { page, worker, base } = await setup();
   await navigation(page, worker);
@@ -988,6 +1014,7 @@ async function regressions() {
   await automaticPreload(page, worker);
   await worker.evaluate(()=>chrome.storage.local.set({workbenchPreloadOriginals:false}));
   await largeFeed(page,worker);
+  await homeLink(page);
 }
 
 try {

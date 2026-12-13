@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.6.1 - 2026-12-13
+
+- Click the workbench logo or PixivPlus name to return to the Pixiv homepage in the current tab. The link also works with Enter and remains available in narrow windows.
+
 ## 2.6.0 - 2026-12-13
 
 - Show the existing thumbnail immediately and let the first regular image appear while multi-page metadata loads. Keep confirmed read marks, accurate page numbering and explicit labels for preview dimensions.

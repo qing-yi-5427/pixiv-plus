@@ -279,7 +279,9 @@
     .ppw-shell{height:100%;background:var(--paper);pointer-events:auto;display:flex;flex-direction:column;overflow:hidden;isolation:isolate;font-variant-numeric:tabular-nums}
     header,nav,footer,.row,summary{display:flex;align-items:center;gap:4px}
     header{height:58px;padding:0 16px;flex:none;border-bottom:1px solid var(--line)}
-    header b{font-size:17px;letter-spacing:-.5px;display:flex;align-items:center;gap:9px}
+    header a{color:inherit;text-decoration:none;border-radius:8px;min-height:38px;font-weight:700;font-size:17px;letter-spacing:-.5px;display:flex;align-items:center;gap:9px}
+    header a:hover{color:var(--blue)}
+    header a:hover .logo{box-shadow:0 0 0 3px var(--tint)}
     .logo{width:30px;height:30px;border-radius:25%;background:#086bdc;fill:white;stroke:none}
     header strong{margin:0 8px 0 14px;padding-left:16px;border-left:1px solid var(--line);font-size:14px}
     #ppw-summary,#ppw-count,#ppw-facts,nav{color:var(--muted);font-size:12px}
@@ -381,7 +383,7 @@
     @container (max-width:540px){footer{display:flex;justify-content:space-between;padding:0 5px}#ppw-tags{max-width:24%}#ppw-page-nav{gap:0}#ppw-tags summary{padding:6px}.ppw-stage img{max-width:calc(100% - 70px)}.ppw-work-nav{width:28px;height:32px;padding:0}#ppw-work-prev{left:3px}#ppw-work-next{right:3px}}
     @container (max-width:415px){main .head{height:auto;flex-wrap:wrap;justify-content:center;padding:7px 6px;gap:2px}.identity{flex:0 0 100%;max-width:100%;margin:0;padding:0 5px}#ppw-current-title{font-size:14px}#ppw-tags{max-width:19%}#ppw-tags summary{font-size:0}#ppw-tags summary:before{content:"#";font-size:14px}footer{gap:1px}footer button{padding:0 3px}#ppw-index{width:2.35em}#ppw-zoom-reset{width:40px;font-size:12px}.ppw-stage img{max-width:100%}.ppw-work-nav{opacity:.88}}
     @media(max-width:990px){#ppw-summary,header strong{display:none}}
-    @media(max-width:760px){header b{font-size:0;gap:0}header{padding:0 6px;gap:0;height:48px}header button{padding:0 7px}#ppw-load-originals .label,.search kbd{display:none}.search{padding:0 6px}}
+    @media(max-width:760px){header a{font-size:0;gap:0}header{padding:0 6px;gap:0;height:48px}header button{padding:0 7px}#ppw-load-originals .label,.search kbd{display:none}.search{padding:0 6px}}
     @media(max-width:640px){
       .ppw-body{grid-template-columns:76px minmax(0,1fr)}
       #ppw-resizer,#ppw-density,#ppw-count,nav span,.ppw-thumb-label{display:none}
@@ -401,7 +403,7 @@
     shell.setAttribute('aria-label', 'PixivPlus Workbench');
     shell.innerHTML = `
       <header>
-        <b><svg class="logo" aria-hidden="true" viewBox="0 0 128 128"><path fill-rule="evenodd" d="M29 108V55a37 37 0 1 1 18 31.7V108zM66 33a22 22 0 0 0 22 22 22 22 0 0 0-22 22 22 22 0 0 0-22-22 22 22 0 0 0 22-22"/></svg>PixivPlus</b>
+        <a id="ppw-home" href="https://www.pixiv.net/" target="_self" aria-label="PixivPlus – Back to Pixiv home" title="Back to Pixiv home"><svg class="logo" aria-hidden="true" viewBox="0 0 128 128"><path fill-rule="evenodd" d="M29 108V55a37 37 0 1 1 18 31.7V108zM66 33a22 22 0 0 0 22 22 22 22 0 0 0-22 22 22 22 0 0 0-22-22 22 22 0 0 0 22-22"/></svg>PixivPlus</a>
         <strong>Following feed</strong><span id="ppw-summary"></span>
         <div class="search"><label class="row" data-i="search"><input type="search" id="ppw-search" aria-label="Search loaded titles, artists or IDs"><kbd>/</kbd></label></div>
         <button id="ppw-load-originals" data-i="layers"><span class="label">Load originals</span></button>
